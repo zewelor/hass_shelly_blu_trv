@@ -24,11 +24,22 @@ A custom Home Assistant integration for **Shelly BLU TRV** (Thermostatic Radiato
 
 ## Installation
 
-### HACS (Recommended)
+### Beta from this fork
+
+Download the integration ZIP from [Releases](https://github.com/zewelor/hass_shelly_blu_trv/releases).
+Extract the archive into your Home Assistant configuration directory. The manifest
+should be at `custom_components/shelly_blu_trv/manifest.json`. Restart Home Assistant.
+Keep only one copy of this integration. Back up any existing installation before replacing it.
+
+The beta uses RX_CTL notifications with a polling fallback. It shares one connection for
+status and scheduled configuration and device information reads. Temperature writes
+still use a separate connection for verification.
+
+### HACS
 
 1. Open HACS in Home Assistant
 2. Click the three dots menu (top right) → **Custom repositories**
-3. Add `https://github.com/reinhard-brandstaedter/hass_shelly_blu_trv` as an **Integration**
+3. Add `https://github.com/zewelor/hass_shelly_blu_trv` as an **Integration**
 4. Search for "Shelly BLU TRV" and install
 5. Restart Home Assistant
 
@@ -41,18 +52,18 @@ A custom Home Assistant integration for **Shelly BLU TRV** (Thermostatic Radiato
 
 ### Pairing
 
-Before adding the integration, you need to pair each TRV with your ESPHome Bluetooth Proxy:
+If the TRV is already paired with the selected proxy, skip pairing. Otherwise, when prompted during setup:
 
-1. On the TRV, turn the knob **4 times clockwise/ccw back/forth** within 10 seconds to enter the menu and then turn the know to enter BLE pairing mode (the display will show "bLe" blinking)
+1. On the TRV, turn the knob **4 times clockwise/ccw back/forth** within 10 seconds to enter the menu and then turn the knob to enter BLE pairing mode (the display will show "bLe" blinking)
 2. The TRV stays in pairing mode for ~30 seconds
 
 ### Adding a device
 
 1. Go to **Settings → Devices & Services → Add Integration**
 2. Search for **Shelly BLU TRV**
-3. Select your discovered TRV from the list
+3. Select your discovered TRV or type its Bluetooth MAC address, even if other Shelly devices appear in the list.
 4. Enter a device name
-5. The integration will attempt to connect and verify communication
+5. Select the Bluetooth proxy paired with the valve. The integration verifies the device model before creating the entry.
 
 ### External temperature feed
 
@@ -103,7 +114,7 @@ RPC Commands (active, on-demand + 5min poll)
 
 If you see `BluetoothGATTErrorResponse: Unknown error (19)` in the logs, the BLE bond between the ESP32 proxy and the TRV has gone stale. Fix by re-pairing:
 
-1. Turn the TRV knob **4 times clockwise/ccw** within 10 seconds to enter the menu and then turn the know to enter BLE pairing mode
+1. Turn the TRV knob **4 times clockwise/ccw** within 10 seconds to enter the menu and then turn the knob to enter BLE pairing mode
 2. Wait for the next connection attempt (or restart the integration)
 
 ### TRV supports max 4 bonded peers
