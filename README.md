@@ -32,8 +32,18 @@ should be at `custom_components/shelly_blu_trv/manifest.json`. Restart Home Assi
 Keep only one copy of this integration. Back up any existing installation before replacing it.
 
 The beta uses RX_CTL notifications with a polling fallback. It shares one connection for
-status and scheduled configuration and device information reads. Temperature writes
-still use a separate connection for verification.
+status and scheduled configuration and device information reads.
+
+When you set a target temperature, the integration waits two seconds for the
+valve to apply it, then checks the target on the same connection. If the reply
+is lost, it reads the target after reconnecting before deciding whether to resend.
+Identical requests share an operation. A new target replaces any pending writes.
+
+On a weak link, the integration makes up to four attempts within 60 seconds,
+including time spent waiting for the proxy and connecting. Between attempts it
+releases the proxy and waits for a new Bluetooth advertisement or ten seconds,
+whichever comes first. If a boost or calibration command loses its reply, the
+integration reports failure and leaves it to you to check whether it ran.
 
 ### HACS
 
