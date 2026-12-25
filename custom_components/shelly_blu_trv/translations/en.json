@@ -3,9 +3,9 @@
     "step": {
       "user": {
         "title": "Shelly BLU TRV",
-        "description": "Select a discovered Shelly BLU TRV device or enter the MAC address manually.",
+        "description": "Select a discovered device or enter your TRV’s Bluetooth MAC address.",
         "data": {
-          "address": "Device",
+          "address": "Device or MAC address",
           "name": "Device name (optional)"
         }
       },
@@ -18,10 +18,15 @@
       },
       "pair": {
         "title": "Pair with Shelly BLU TRV",
-        "description": "To pair with **{name}** ({address}):\n\n1. On the TRV, turn the knob **4 steps clockwise** to enter pairing mode\n2. The LED will flash **blue** for 30 seconds\n3. Click **Submit** below while the LED is flashing\n\nNote: The TRV supports a maximum of 4 bonded devices."
+        "description": "Choose the Bluetooth proxy for **{name}** ({address}). If this TRV is already paired with that proxy, submit directly. Otherwise activate bLE pairing on the TRV and submit while bLE is flashing.",
+        "data": {
+          "preferred_proxy": "Preferred Bluetooth proxy"
+        }
       }
     },
     "error": {
+      "invalid_address": "Enter a valid Bluetooth MAC address, such as 02:00:00:00:AB:CD.",
+      "unsupported_device": "The selected device did not identify itself as a Shelly BLU TRV.",
       "device_not_found": "Device not found. Make sure a Bluetooth proxy is in range.",
       "cannot_connect": "Could not connect to the device. Make sure it is in pairing mode and try again.",
       "timeout": "Connection timed out. Make sure the device is in pairing mode and within range."

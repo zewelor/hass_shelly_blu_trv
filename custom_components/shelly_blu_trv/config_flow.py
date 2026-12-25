@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -11,9 +12,21 @@ from homeassistant.components.bluetooth import (
     async_discovered_service_info,
     async_scanner_devices_by_address,
 )
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import callback
+from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .const import (
     CONF_DEVICE_ADDRESS,
@@ -23,11 +36,10 @@ from .const import (
     CONF_PREFERRED_PROXY,
     DOMAIN,
     SHELLY_MANUFACTURER_ID,
-    SHELLY_RPC_SERVICE_UUID,
 )
+from .shelly_ble import ShellyBluTrvBleClient
 
 _PROXY_AUTO = ""  # sentinel: let HA pick the best available proxy
-from .shelly_ble import ShellyBluTrvBleClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,50 +113,37 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            self._address = user_input[CONF_ADDRESS]
-            self._name = user_input.get("name", f"Shelly BLU TRV {self._address}")
+            address = format_mac(user_input[CONF_ADDRESS].strip()).upper()
+            if re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address):
+                self._address = address
+                self._name = user_input.get("name", f"Shelly BLU TRV {address}")
+                await self.async_set_unique_id(address.replace(":", "").lower())
+                self._abort_if_unique_id_configured()
+                return await self.async_step_pair()
+            errors[CONF_ADDRESS] = "invalid_address"
 
-            await self.async_set_unique_id(
-                self._address.replace(":", "").lower()
-            )
-            self._abort_if_unique_id_configured()
-
-            return await self.async_step_pair()
-
-        # Find discovered Shelly BLU devices
-        discovered = async_discovered_service_info(self.hass)
-        shelly_devices: dict[str, str] = {}
-        for info in discovered:
+        options: list[SelectOptionDict] = []
+        for info in async_discovered_service_info(self.hass):
             if SHELLY_MANUFACTURER_ID in (info.manufacturer_data or {}):
                 label = f"{info.name or 'Unknown'} ({info.address})"
-                shelly_devices[info.address] = label
+                options.append(SelectOptionDict(value=info.address, label=label))
                 self._discovered_devices[info.address] = info
 
-        if shelly_devices:
-            return self.async_show_form(
-                step_id="user",
-                data_schema=vol.Schema(
-                    {
-                        vol.Required(CONF_ADDRESS): vol.In(shelly_devices),
-                        vol.Optional("name"): str,
-                    }
-                ),
-                errors=errors,
+        # A TRV advertising only BTHome data may be absent from the list.
+        address_selector = SelectSelector(
+            SelectSelectorConfig(
+                options=options, custom_value=True, mode=SelectSelectorMode.DROPDOWN
             )
-
-        # No devices found - allow manual MAC entry
+        )
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_ADDRESS): str,
+                    vol.Required(CONF_ADDRESS): address_selector if options else str,
                     vol.Optional("name"): str,
                 }
             ),
             errors=errors,
-            description_placeholders={
-                "no_devices": "No Shelly BLU devices found. Enter the MAC address manually."
-            },
         )
 
     async def async_step_pair(
@@ -216,8 +215,10 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
 
                     if device_info is None:
                         errors["base"] = "cannot_connect"
+                    elif device_info.get("model") != "BluTRV":
+                        errors["base"] = "unsupported_device"
                     else:
-                        model = device_info.get("model", "SBLUTRV-001")
+                        model = device_info["model"]
                         firmware = device_info.get("fw_id", "unknown")
 
                         _LOGGER.info(
