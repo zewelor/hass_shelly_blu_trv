@@ -1,0 +1,415 @@
+"""Regression tests for BLE transactions and the Home Assistant climate entity."""
+
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.shelly_blu_trv import shelly_ble as ble
+from custom_components.shelly_blu_trv.climate import ShellyBluTrvClimate
+from custom_components.shelly_blu_trv.coordinator import COMMAND_FAILED
+
+
+class RpcTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = ble.ShellyBluTrvBleClient(Mock(), "test")
+        self.client._client = AsyncMock()
+        self.client._connected = True
+        self.client._mtu = 247
+        self.client._client.services = Mock()
+        self.client._client.services.get_characteristic.return_value.properties = [
+            "read"
+        ]
+        self.enterContext(patch.object(ble, "_next_rpc_id", return_value=7))
+
+    def responses(self, *frames):
+        chunks = []
+        for frame in frames:
+            body = json.dumps(frame).encode()
+            chunks.extend([len(body).to_bytes(4, "big"), body[:8], body[8:]])
+        self.client._client.read_gatt_char.side_effect = chunks
+
+    async def test_notifications_wake_two_calls_on_one_link(self):
+        backend = self.client._client
+        backend.services.get_characteristic.return_value.properties = ["notify"]
+        self.responses(
+            {"id": 7, "result": {"pos": 0}}, {"id": 7, "result": {"enable": True}}
+        )
+
+        async def write(uuid, data, **kwargs):
+            if uuid == ble.SHELLY_RPC_DATA_UUID:
+                callback = backend.start_notify.await_args.args[1]
+                callback(None, b"\x00\x00\x00\x20")
+
+        backend.write_gatt_char.side_effect = write
+        async with asyncio.timeout(0.3):
+            self.assertEqual((await self.client.async_get_status()).pos, 0)
+            self.assertTrue((await self.client.async_get_config())["enable"])
+        backend.start_notify.assert_awaited_once()
+        self.assertEqual(
+            backend.start_notify.await_args.args[0], ble.SHELLY_RPC_RX_CTL_UUID
+        )
+
+    async def test_notification_unavailable_or_lost(self):
+        backend = self.client._client
+        backend.services.get_characteristic.return_value.properties = ["indicate"]
+        self.responses({"id": 7, "result": {"pos": 12}})
+        backend.start_notify.side_effect = ble.BleakError("unsupported")
+        self.assertEqual((await self.client.async_get_status()).pos, 12)
+        backend.start_notify.assert_awaited_once()
+
+    async def test_encrypted_tx_control_precedes_protected_subscription(self):
+        backend = self.client._client
+        backend.services.get_characteristic.return_value.properties = ["notify"]
+        self.responses({"id": 7, "result": {"pos": 21}})
+        protected = ble.BleakError("error=15 description=Insufficient encryption")
+        backend.write_gatt_char.side_effect = [protected, None, None]
+
+        async def subscribe(uuid, callback):
+            if not backend.pair.await_count:
+                self.fail("subscription before pairing")
+
+        backend.start_notify.side_effect = subscribe
+        self.assertEqual((await self.client.async_get_status()).pos, 21)
+        backend.pair.assert_awaited_once()
+        self.assertEqual(backend.start_notify.await_count, 1)
+
+    async def test_silent_subscription_polls_without_resending(self):
+        backend = self.client._client
+        backend.services.get_characteristic.return_value.properties = ["notify"]
+        self.responses({"id": 7, "result": {"pos": 21}})
+        self.assertEqual((await self.client.async_get_status()).pos, 21)
+        backend.start_notify.assert_awaited_once()
+        self.assertEqual(backend.write_gatt_char.await_count, 2)
+
+    async def test_stale_then_current(self):
+        self.responses(
+            {"id": 6, "result": {"pos": 42}},
+            {"id": 7, "result": {"pos": 0, "target_C": 4.0}},
+        )
+        status = await self.client.async_get_status()
+        self.assertEqual((status.pos, status.target_C), (0, 4.0))
+
+    async def test_missing_id_does_not_acknowledge_write(self):
+        self.responses({"result": None})
+        with self.assertRaises(TimeoutError):
+            await self.client.async_rpc_call(
+                "TRV.SetTarget", {"id": 0, "target_C": 4}, timeout=0.8
+            )
+
+    async def test_truncated_json(self):
+        body = b'{"id":7,"result":'
+        self.client._client.read_gatt_char.side_effect = [
+            len(body).to_bytes(4, "big"),
+            body,
+        ]
+        with self.assertRaises(json.JSONDecodeError):
+            await self.client.async_get_status()
+
+    async def test_empty_data_is_bounded(self):
+        async def read(uuid):
+            await asyncio.sleep(0.01)
+            return (
+                bytes.fromhex("00000020") if uuid == ble.SHELLY_RPC_RX_CTL_UUID else b""
+            )
+
+        self.client._client.read_gatt_char.side_effect = read
+        async with asyncio.timeout(2):
+            with self.assertRaises(TimeoutError):
+                await self.client.async_rpc_call("TRV.GetStatus", timeout=0.8)
+
+    async def test_null_write_success(self):
+        self.responses({"id": 7, "result": None})
+        self.assertTrue(await self.client.async_set_target_temperature(4.5))
+
+    async def test_error_is_not_write_success(self):
+        self.responses({"id": 7, "error": {"code": 400, "message": "invalid"}})
+        with self.assertRaises(ConnectionError):
+            await self.client.async_set_target_temperature(4.5)
+
+    async def test_missing_status_is_not_fresh(self):
+        self.responses({"id": 7, "result": None})
+        with self.assertRaises(ConnectionError):
+            await self.client.async_get_status()
+
+
+class ClimateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.coordinator = Mock(
+            state=ble.ShellyBluTrvState(), base_unique_id="test", device_name="test"
+        )
+        self.entity = ShellyBluTrvClimate(self.coordinator)
+        self.entity.async_write_ha_state = Mock()
+
+    async def test_failed_verification_preserves_target(self):
+        self.coordinator.state.status.target_C = 4
+        self.coordinator.async_set_target_verified = AsyncMock(return_value=False)
+        with self.assertRaises(HomeAssistantError):
+            await self.entity.async_set_temperature(temperature=4.5)
+        self.assertEqual(self.coordinator.state.status.target_C, 4)
+        self.assertIsNone(self.coordinator.state.bthome.target_temperature)
+
+    async def test_failed_boost_preserves_state(self):
+        self.coordinator.async_write_command = AsyncMock(
+            side_effect=HomeAssistantError("failed")
+        )
+        with self.assertRaises(HomeAssistantError):
+            await self.entity.async_set_preset_mode("boost")
+        self.assertFalse(self.coordinator.state.status.boost_active)
+
+    async def test_config_limits(self):
+        status = self.coordinator.state.status
+        status.min_target_C, status.max_target_C = 4, 28
+        self.entity._update_attrs()
+        self.assertEqual((self.entity.min_temp, self.entity.max_temp), (4, 28))
+
+
+class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from custom_components.shelly_blu_trv import coordinator as co
+
+        self.enterContext(
+            patch(
+                "homeassistant.components.bluetooth.update_coordinator.async_address_present",
+                return_value=True,
+            )
+        )
+        self.enterContext(patch.object(co, "_fallback_semaphore", asyncio.Semaphore(1)))
+        self.enterContext(patch.object(co, "RETRY_DELAY", 0))
+        self.enterContext(patch.object(co, "MAX_RETRIES", 2))
+        self.c = co.ShellyBluTrvCoordinator(Mock(), Mock(), "test", "test")
+        self.c._refresh_ble_device = Mock()
+        self.c._resolve_proxy_source = Mock(return_value=None)
+        self.c.async_update_listeners = Mock()
+        self.client = self.c.client
+        self.client.connect = AsyncMock()
+        self.client.disconnect = AsyncMock()
+
+    async def test_status_rejection_is_not_a_bond_failure(self):
+        self.client.async_get_status = AsyncMock(
+            side_effect=ble.RpcRejectedError("unauthorized")
+        )
+        self.c._notify_bond_failure = Mock()
+        await self.c._async_update(None)
+        self.client.connect.assert_awaited_once()
+        self.c._notify_bond_failure.assert_not_called()
+        self.assertEqual(self.c._auth_failed_at, 0)
+        self.assertEqual(self.c.state.last_rpc_poll, 0)
+
+    async def test_transport_auth_failure_still_backs_off(self):
+        self.client.async_get_status = AsyncMock(
+            side_effect=ble.BleakError("Insufficient encryption")
+        )
+        self.c._notify_bond_failure = Mock()
+        await self.c._async_update(None)
+        await self.c._async_update(None)
+        self.client.connect.assert_awaited_once()
+        self.c._notify_bond_failure.assert_called_once()
+
+    async def test_advertisement_during_metadata_survives(self):
+        from custom_components.shelly_blu_trv import coordinator as co
+
+        async def config():
+            info = Mock(
+                device=None,
+                rssi=-74,
+                manufacturer_data={},
+                service_data={
+                    "fcd2": bytes.fromhex("440095016445c80045ce00540428000300")
+                },
+            )
+            with patch.object(
+                co.ActiveBluetoothDataUpdateCoordinator, "_async_handle_bluetooth_event"
+            ):
+                self.c._async_handle_bluetooth_event(info, None)
+            return {"enable": True}
+
+        self.client.async_get_status = AsyncMock(
+            return_value=ble.ShellyBluTrvStatus(target_C=4, current_C=19)
+        )
+        self.client.async_get_config = AsyncMock(side_effect=config)
+        self.client.async_get_device_info = AsyncMock(return_value={})
+        await self.c._async_update(None)
+        self.assertEqual(self.c.state.bthome.target_temperature, 20)
+        self.assertEqual(self.c.state.bthome.current_temperature, 20.6)
+        self.assertEqual(self.c._confirmed_target, 20)
+
+    async def test_failed_entity_writes_do_not_update_state(self):
+        from custom_components.shelly_blu_trv.button import _identify
+        from custom_components.shelly_blu_trv.number import (
+            ShellyBluTrvExternalTemp,
+            ShellyBluTrvMinValvePosition,
+        )
+        from custom_components.shelly_blu_trv.switch import (
+            SWITCH_DESCRIPTIONS,
+            ShellyBluTrvSwitch,
+        )
+
+        self.c.async_rpc_command = AsyncMock(return_value=COMMAND_FAILED)
+        self.c.state.status.floor_heating = False
+        self.c.state.status.min_valve_position = 3
+        switch = ShellyBluTrvSwitch(self.c, SWITCH_DESCRIPTIONS[0])
+        number = ShellyBluTrvMinValvePosition(self.c)
+        external = ShellyBluTrvExternalTemp(self.c)
+        for entity in (switch, number, external):
+            entity.async_write_ha_state = Mock()
+        for call in (
+            switch.async_turn_on(),
+            number.async_set_native_value(10),
+            external.async_set_native_value(21),
+            _identify(self.c),
+        ):
+            with self.subTest(call=call), self.assertRaises(HomeAssistantError):
+                await call
+        self.assertFalse(self.c.state.status.floor_heating)
+        self.assertEqual(self.c.state.status.min_valve_position, 3)
+        external.async_write_ha_state.assert_not_called()
+
+    async def test_device_rejection_not_retried(self):
+        self.enterContext(patch.object(ble, "_next_rpc_id", return_value=7))
+        self.client._connected = True
+        self.client._client = AsyncMock()
+        self.client._client.services = Mock()
+        self.client._client.services.get_characteristic.return_value.properties = [
+            "read"
+        ]
+        self.client._mtu = 247
+        body = b'{"id":7,"error":{"code":400,"message":"invalid"}}'
+        self.client._client.read_gatt_char.side_effect = [
+            len(body).to_bytes(4, "big"),
+            body,
+        ] * 2
+        result = await self.c.async_rpc_command("TRV.SetBoost", {"id": 0})
+        self.assertIs(result, COMMAND_FAILED)
+        self.client.connect.assert_awaited_once()
+
+    async def test_uncertain_write_invalidates_previous_confirmation(self):
+        self.c._record_confirmed_target(20)
+        self.client.async_rpc_call = AsyncMock(return_value=None)
+        self.client.async_get_status = AsyncMock(side_effect=TimeoutError)
+        self.assertFalse(await self.c.async_set_target_verified(22, 0))
+        self.client.async_get_status.side_effect = None
+        self.client.async_get_status.return_value = ble.ShellyBluTrvStatus(target_C=20)
+        self.assertTrue(await self.c.async_set_target_verified(20, 0))
+        self.client.async_rpc_call.assert_awaited_with(
+            "TRV.SetTarget", {"id": 0, "target_C": 20}
+        )
+
+    async def test_poll_supersedes_stale_advertisement(self):
+        self.c.state.bthome.target_temperature = 20
+        self.c.state.bthome.current_temperature = 19
+        self.client.async_get_status = AsyncMock(
+            return_value=ble.ShellyBluTrvStatus(target_C=4, current_C=18)
+        )
+        self.client.async_get_config = AsyncMock(
+            return_value={
+                "min_target_C": 4,
+                "max_target_C": 30,
+                "enable": False,
+                "min_valve_position": 0,
+            }
+        )
+        self.client.async_get_device_info = AsyncMock(return_value={})
+        self.c.async_rpc_command = AsyncMock()
+        await self.c._async_update(None)
+        self.client.connect.assert_awaited_once()
+        self.client.disconnect.assert_awaited_once()
+        self.client.async_get_device_info.assert_awaited_once()
+        self.c.async_rpc_command.assert_not_awaited()
+        await self.c._async_update(None)
+        self.client.async_get_config.assert_awaited_once()
+        self.client.async_get_device_info.assert_awaited_once()
+        entity = ShellyBluTrvClimate(self.c)
+        entity._update_attrs()
+        self.assertEqual(
+            (entity.native_target_temperature, entity.native_current_temperature),
+            (4, 18),
+        )
+        self.assertEqual(entity.min_temp, 4)
+        self.assertEqual(entity.hvac_mode, "off")
+
+    async def test_metadata_rejection_does_not_trigger_bond_recovery(self):
+        self.client.async_get_status = AsyncMock(
+            return_value=ble.ShellyBluTrvStatus(pos=17)
+        )
+        self.client.async_get_config = AsyncMock(
+            side_effect=ble.RpcRejectedError("unauthorized")
+        )
+        self.client.async_get_device_info = AsyncMock(return_value={})
+        self.c._notify_bond_failure = Mock()
+        self.c.async_rpc_command = AsyncMock()
+        await self.c._async_update(None)
+        self.c._notify_bond_failure.assert_not_called()
+        self.assertEqual(self.c._auth_failed_at, 0)
+        self.client.async_get_device_info.assert_awaited_once()
+        self.c.async_rpc_command.assert_not_awaited()
+
+    async def test_device_info_rejection_preserves_config(self):
+        self.client.async_get_status = AsyncMock(
+            return_value=ble.ShellyBluTrvStatus(pos=17)
+        )
+        self.client.async_get_config = AsyncMock(return_value={"min_target_C": 4})
+        self.client.async_get_device_info = AsyncMock(
+            side_effect=ble.RpcRejectedError("invalid")
+        )
+        self.c.async_rpc_command = AsyncMock()
+        await self.c._async_update(None)
+        self.assertEqual(self.c.state.status.min_target_C, 4)
+        self.c.async_rpc_command.assert_not_awaited()
+
+    async def test_config_error_keeps_status_and_retries_only_reads(self):
+        self.client.async_get_status = AsyncMock(
+            return_value=ble.ShellyBluTrvStatus(pos=17)
+        )
+        self.client.async_get_config = AsyncMock(side_effect=TimeoutError)
+        self.client.async_get_device_info = AsyncMock()
+        self.c.async_rpc_command = AsyncMock(side_effect=[{"min_target_C": 4}, {}])
+        await self.c._async_update(None)
+        self.client.async_get_config.assert_awaited_once()
+        self.client.async_get_device_info.assert_not_awaited()
+        self.client.async_get_status.assert_awaited_once()
+        self.assertEqual(self.c.state.status.pos, 17)
+        self.assertEqual(self.c.state.status.min_target_C, 4)
+        self.client.disconnect.assert_awaited_once()
+
+    async def test_poll_failure_preserves_flags_and_timestamp(self):
+        self.c.state.status.not_mounted = True
+        self.c.state.last_rpc_poll = 123
+        self.client.async_get_status = AsyncMock(side_effect=TimeoutError)
+        await self.c._async_update(None)
+        self.assertTrue(self.c.state.status.not_mounted)
+        self.assertEqual(self.c.state.last_rpc_poll, 123)
+        self.c.async_update_listeners.assert_not_called()
+
+
+class AdvertisementTests(unittest.TestCase):
+    # Captured BLU TRV v2 (1.5.2) service data up to the raw object.
+    prefix = bytes.fromhex("44 00 95 01 64 45 2800 45 c300")
+
+    def parse(self, suffix):
+        return ble.parse_bthome_advertisement(
+            {},
+            {
+                "0000fcd2-0000-1000-8000-00805f9b34fb": self.prefix
+                + bytes.fromhex(suffix)
+            },
+        )
+
+    def test_raw_object_boundaries(self):
+        for raw in ("54 04 f0ff0200", "54 01 00", "54 00", "54 03 3a0100"):
+            with self.subTest(raw=raw):
+                # The trailing event is synthetic.
+                data = self.parse(raw + " 3a 02")
+                self.assertEqual(data.button_event, 2)
+                self.assertEqual(
+                    (data.target_temperature, data.current_temperature), (4.0, 19.5)
+                )
+
+    def test_truncated_raw_preserves_previous_objects(self):
+        for raw in ("54", "54 04 f0 3a 01"):
+            with self.subTest(raw=raw):
+                data = self.parse(raw)
+                self.assertIsNone(data.button_event)
+                self.assertEqual(data.current_temperature, 19.5)
