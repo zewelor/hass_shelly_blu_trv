@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable
+from datetime import timedelta
 from typing import Any
 
 from bleak.backends.device import BLEDevice
 from homeassistant.components.bluetooth import (
-    BluetoothScannerDevice,
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
     async_scanner_devices_by_address,
@@ -18,14 +19,20 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.components.persistent_notification import async_create as pn_create
-from datetime import timedelta
-
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import async_get as dr_async_get
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
+from homeassistant.helpers.device_registry import async_get as dr_async_get
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import DOMAIN, POLL_INTERVAL
+from .const import POLL_INTERVAL
+from .shelly_ble import (
+    RpcRejectedError,
+    ShellyBluTrvBleClient,
+    ShellyBluTrvState,
+    ShellyBluTrvStatus,
+    parse_bthome_advertisement,
+)
 
 CONFIG_POLL_INTERVAL = 3600  # Re-fetch Trv.GetConfig at most once per hour
 EXT_TEMP_MIN_INTERVAL = 60    # Minimum seconds between SetExternalTemperature BLE calls
@@ -33,14 +40,6 @@ EXT_TEMP_MIN_DELTA = 0.3      # Minimum °C change required to send a new value
 EXT_TEMP_KEEPALIVE = 600      # Force resend after this many seconds even if value unchanged
                                # Prevents the TRV's ext_temp_missing timeout (~32 min observed)
 TARGET_CONFIRM_MAX_AGE = 900  # Skip SetTarget if the TRV reported this target within 15 min
-from .shelly_ble import (
-    BTHomeData,
-    ShellyBluTrvBleClient,
-    ShellyBluTrvState,
-    ShellyBluTrvStatus,
-    parse_bthome_advertisement,
-)
-
 _LOGGER = logging.getLogger(__name__)
 
 MAX_RETRIES = 2
@@ -222,7 +221,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self._last_ext_temp_sent: float | None = None
         self._last_ext_temp_time: float = 0
         # Target as last reported by the TRV itself (poll, advertisement or
-        # verified set) — never the optimistic UI fallback in climate.py.
+        # verified set). Invalidate it before sending a different target.
         self._confirmed_target: float | None = None
         self._confirmed_target_at: float = 0
         self._auth_failed_at: float = 0  # epoch time of last auth failure; 0 = never
@@ -344,6 +343,77 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         """Execute an RPC command with retries (cancellation-safe)."""
         return await _shielded(self._async_rpc_command_impl(method, params))
 
+    async def async_write_command(self, method: str, params: dict[str, Any]) -> None:
+        """Surface failed entity commands while accepting a null acknowledgement."""
+        if await self.async_rpc_command(method, params) is COMMAND_FAILED:
+            raise HomeAssistantError(f"{method} failed")
+
+    @callback
+    def _apply_status(self, status: ShellyBluTrvStatus) -> None:
+        """Apply the reply before any await can deliver a newer advertisement."""
+        # Merge new values into existing status, preserving previous
+        # values for any fields that came back as None
+        old = self.state.status
+        if status.pos is not None:
+            old.pos = status.pos
+        if status.current_C is not None:
+            old.current_C = status.current_C
+            self.state.bthome.current_temperature = status.current_C
+        if status.target_C is not None:
+            old.target_C = status.target_C
+            self.state.bthome.target_temperature = status.target_C
+            self._record_confirmed_target(status.target_C)
+        if status.steps is not None:
+            old.steps = status.steps
+        old.not_calibrated = status.not_calibrated
+        old.not_mounted = status.not_mounted
+        old.battery_low = status.battery_low
+        old.ext_temp_missing = status.ext_temp_missing
+        if status.ext_temp_missing:
+            # TRV has dropped the external temperature — reset the
+            # keepalive timer so the next automation invocation
+            # bypasses the delta check and resends immediately.
+            _LOGGER.debug(
+                "ext_temp_missing detected for %s — resetting ext temp timer",
+                self.device_name,
+            )
+            self._last_ext_temp_time = 0
+        old.boost_active = status.boost_active
+        old.boost_started_at = status.boost_started_at
+        old.boost_duration = status.boost_duration
+        old.override_active = status.override_active
+        old.override_started_at = status.override_started_at
+        old.override_duration = status.override_duration
+
+        self.state.last_rpc_poll = time.time()
+        _LOGGER.debug(
+            "Poll result for %s: target=%.1f, current=%.1f, pos=%s",
+            self.device_name,
+            old.target_C or 0,
+            old.current_C or 0,
+            old.pos,
+        )
+
+    async def _read_metadata(self) -> tuple[dict | None, dict | None]:
+        """Reserve None for reads that still need a fresh connection."""
+        async def read(request: Awaitable[dict | None]) -> dict:
+            try:
+                return await request or {}
+            except RpcRejectedError as err:
+                _LOGGER.debug("Metadata read rejected by %s: %s", self.device_name, err)
+                return {}
+
+        config = None
+        try:
+            config = await read(self._client.async_get_config())
+            return config, await read(self._client.async_get_device_info())
+        except Exception as err:
+            _LOGGER.debug("Supplementary read failed for %s: %s", self.device_name, err)
+            if self._is_bond_failure(err):
+                self._auth_failed_at = time.time()
+                self._notify_bond_failure()
+            return config, None
+
     async def _async_update_impl(
         self,
         service_info: BluetoothServiceInfoBleak | None,
@@ -403,54 +473,25 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 async with self._device_lock:
                     try:
                         async with _get_proxy_semaphore(self._resolve_proxy_source()):
-                            await self._client.connect()
-                            status = await self._client.async_get_status()
-                            await self._client.disconnect()
+                            try:
+                                await self._client.connect()
+                                status = await self._client.async_get_status()
+                                self._apply_status(status)
+                                now = self.state.last_rpc_poll
+                                self._auth_failed_at = 0
+                                needs_config = (
+                                    self.state.status.min_valve_position is None
+                                    or now - self._last_config_poll >= CONFIG_POLL_INTERVAL
+                                )
+                                if needs_config:
+                                    config, device_info = await self._read_metadata()
+                            finally:
+                                await self._client.disconnect()
 
-                        # Merge new values into existing status, preserving previous
-                        # values for any fields that came back as None
-                        old = self.state.status
-                        if status.pos is not None:
-                            old.pos = status.pos
-                        if status.current_C is not None:
-                            old.current_C = status.current_C
-                        if status.target_C is not None:
-                            old.target_C = status.target_C
-                            self._record_confirmed_target(status.target_C)
-                        if status.steps is not None:
-                            old.steps = status.steps
-                        old.not_calibrated = status.not_calibrated
-                        old.not_mounted = status.not_mounted
-                        old.battery_low = status.battery_low
-                        old.ext_temp_missing = status.ext_temp_missing
-                        if status.ext_temp_missing:
-                            # TRV has dropped the external temperature — reset the
-                            # keepalive timer so the next automation invocation
-                            # bypasses the delta check and resends immediately.
-                            _LOGGER.debug(
-                                "ext_temp_missing detected for %s — resetting ext temp timer",
-                                self.device_name,
-                            )
-                            self._last_ext_temp_time = 0
-                        old.boost_active = status.boost_active
-                        old.boost_started_at = status.boost_started_at
-                        old.boost_duration = status.boost_duration
-                        old.override_active = status.override_active
-                        old.override_started_at = status.override_started_at
-                        old.override_duration = status.override_duration
-
-                        self.state.last_rpc_poll = time.time()
-                        _LOGGER.debug(
-                            "Poll result for %s: target=%.1f, current=%.1f, pos=%s",
-                            self.device_name,
-                            old.target_C or 0,
-                            old.current_C or 0,
-                            old.pos,
-                        )
-                        # Successful connection — clear any auth backoff so
-                        # follow-up RPCs (Trv.GetConfig, ext temp) are not blocked.
-                        self._auth_failed_at = 0
                         break  # Status poll succeeded
+                    except RpcRejectedError as err:
+                        _LOGGER.warning("Status request rejected by %s: %s", self.device_name, err)
+                        return
                     except Exception as err:
                         last_error = err
                         _LOGGER.debug(
@@ -460,10 +501,6 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             self.device_name,
                             err,
                         )
-                        try:
-                            await self._client.disconnect()
-                        except Exception:
-                            pass
                         if self._is_bond_failure(err):
                             self._auth_failed_at = time.time()
                             _LOGGER.warning(
@@ -487,20 +524,16 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             )
             return
 
-        # --- Config poll (Trv.GetConfig) — separate connection, best-effort ---
-        # Kept separate to avoid stale RX_CTL state from the status call
-        # corrupting the config response when sharing the same BLE connection.
-        # Only fetched on first poll (values still None) or once per hour.
-        now = time.time()
-        needs_config = (
-            self.state.status.min_valve_position is None
-            or (now - self._last_config_poll) >= CONFIG_POLL_INTERVAL
-        )
         if needs_config:
-            config = await self.async_rpc_command("Trv.GetConfig", {"id": 0})
+            # Retry only the missing reads, outside both locks on a fresh link.
+            if config is None:
+                config = await self.async_rpc_command("Trv.GetConfig", {"id": 0})
             _LOGGER.debug("Trv.GetConfig result for %s: %s", self.device_name, config)
             if config and isinstance(config, dict):
                 old = self.state.status
+                old.min_target_C = config.get("min_target_C")
+                old.max_target_C = config.get("max_target_C")
+                old.enable = config.get("enable")
                 if config.get("min_valve_position") is not None:
                     old.min_valve_position = config["min_valve_position"]
                 # Flags can come back as either:
@@ -524,8 +557,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     )
                 self._last_config_poll = now
 
-            # Fetch firmware version alongside config — separate BLE connection.
-            device_info = await self.async_rpc_command("Shelly.GetDeviceInfo")
+            if device_info is None:
+                device_info = await self.async_rpc_command("Shelly.GetDeviceInfo")
             if device_info and isinstance(device_info, dict):
                 fw = device_info.get("fw_id")
                 if fw and fw != self.state.firmware:
@@ -871,9 +904,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         """Set target temperature and verify the TRV accepted it.
 
         Uses two separate BLE connections per attempt: one to send
-        TRV.SetTarget and a second to read back TRV.GetStatus. Keeping
-        them separate avoids the RX_CTL stale response_length bug that
-        corrupts the second RPC response when two calls share one connection.
+        TRV.SetTarget and a second to read back TRV.GetStatus after
+        allowing the device time to apply the change.
 
         Returns True if verified, False if all attempts failed.
         """
@@ -937,6 +969,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     try:
                         # Connection 1: send the set command
                         await self._client.connect()
+                        # The write can succeed even if its acknowledgement is lost.
+                        self._confirmed_target = None
                         await self._client.async_rpc_call(
                             "TRV.SetTarget", {"id": 0, "target_C": target_c}
                         )
@@ -945,28 +979,15 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                         # Wait for the TRV to apply the new target before reading back
                         await asyncio.sleep(verify_delay)
 
-                        # Connection 2: read back status to verify (separate connection
-                        # required — two RPCs in one connection corrupt the response via
-                        # stale RX_CTL response_length)
+                        # Keep verification on a fresh connection after the apply delay.
                         self._refresh_ble_device()
                         await self._client.connect()
                         status = await self._client.async_get_status()
+                        self._apply_status(status)
+                        self.async_update_listeners()
                         await self._client.disconnect()
 
-                        if (
-                            status.target_C is not None
-                            and abs(status.target_C - target_c) < 0.1
-                        ):
-                            # Update state with verified values
-                            self.state.status.target_C = status.target_C
-                            self.state.bthome.target_temperature = status.target_C
-                            self._record_confirmed_target(status.target_C)
-                            if status.pos is not None:
-                                self.state.status.pos = status.pos
-                            if status.current_C is not None:
-                                self.state.status.current_C = status.current_C
-                            self.state.last_rpc_poll = time.time()
-                            self.async_update_listeners()
+                        if status.target_C is not None and abs(status.target_C - target_c) < 0.1:
                             _LOGGER.info(
                                 "Target temperature verified for %s: %.1f°C "
                                 "(attempt %d/%d)",
@@ -999,6 +1020,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             await self._client.disconnect()
                         except Exception:
                             pass
+                        if isinstance(err, RpcRejectedError):
+                            return False
                         if self._is_bond_failure(err):
                             self._auth_failed_at = time.time()
                             _LOGGER.warning(
@@ -1027,7 +1050,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         )
         return False
 
-    async def async_set_external_temperature(self, temp_c: float) -> None:
+    async def async_set_external_temperature(self, temp_c: float) -> bool:
         """Push external temperature to the TRV, with debouncing and keepalive.
 
         The TRV is often in a low-power sleep state between advertisements
@@ -1055,7 +1078,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 EXT_TEMP_MIN_DELTA,
                 self.device_name,
             )
-            return
+            return False
 
         if time_since_last < EXT_TEMP_MIN_INTERVAL:
             _LOGGER.debug(
@@ -1064,7 +1087,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 EXT_TEMP_MIN_INTERVAL,
                 self.device_name,
             )
-            return
+            return False
 
         if keepalive_due and self._last_ext_temp_sent is not None:
             _LOGGER.debug(
@@ -1096,6 +1119,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             )
             self._last_ext_temp_sent = prev_sent
             self._last_ext_temp_time = 0  # don't rate-limit the retry
+            raise HomeAssistantError("TRV.SetExternalTemperature failed")
+        return True
 
     async def _async_rpc_command_impl(
         self,
@@ -1174,6 +1199,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             await self._client.disconnect()
                         except Exception:
                             pass
+                        if isinstance(err, RpcRejectedError):
+                            return COMMAND_FAILED
                         if self._is_bond_failure(err):
                             self._auth_failed_at = time.time()
                             _LOGGER.warning(
