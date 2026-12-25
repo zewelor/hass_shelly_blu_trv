@@ -27,7 +27,6 @@ from .const import (
     DEFAULT_BOOST_DURATION,
     SHELLY_RPC_DATA_UUID,
     SHELLY_RPC_RX_CTL_UUID,
-    SHELLY_RPC_SERVICE_UUID,
     SHELLY_RPC_TX_CTL_UUID,
 )
 
@@ -101,6 +100,10 @@ def _pinned_client_class(source: str) -> type[BleakClient]:
     return _PinnedBleakClient
 
 
+class RpcRejectedError(ConnectionError):
+    """The TRV explicitly rejected a request. Repeating it will not help."""
+
+
 def _next_rpc_id() -> int:
     """Get next RPC request ID."""
     global _rpc_id_counter
@@ -127,6 +130,9 @@ class ShellyBluTrvStatus:
     override_started_at: float | None = None
     override_duration: int | None = None
     # Config fields (populated by Trv.GetConfig poll)
+    min_target_C: float | None = None
+    max_target_C: float | None = None
+    enable: bool | None = None
     min_valve_position: int | None = None
     floor_heating: bool | None = None
     silent_mode: bool | None = None
@@ -260,11 +266,14 @@ def parse_bthome_advertisement(
                 pos += 1
 
         elif obj_id == 0x54:
-            # raw data (variable length), skip
-            # From debug log: 0x54 followed by data bytes
-            if pos < len(raw):
-                # Raw sensor data - typically 2 bytes
-                pos += 2
+            # BTHome raw data has a one-byte length followed by that many bytes.
+            if pos >= len(raw):
+                break
+            size = raw[pos]
+            pos += 1
+            if pos + size > len(raw):
+                break
+            pos += size
 
         elif obj_id == 0xF0:
             # Device type identifier
@@ -297,6 +306,7 @@ class ShellyBluTrvBleClient:
         self._address = address
         self._client: BleakClient | None = None
         self._lock = asyncio.Lock()
+        self._rx_ready: asyncio.Event | None = None
         self._connected = False
         self._mtu: int = 20  # Conservative default, will negotiate higher
         self._source_hint: str | None = None  # Set by coordinator before each connect
@@ -414,6 +424,7 @@ class ShellyBluTrvBleClient:
         )
         connect_time = time.monotonic() - connect_started
         self._connected = True
+        self._rx_ready = None
         self._pair_attempted = False
         self._last_pair_failed = False
         self._connected_source = self._client_scanner_source()
@@ -479,6 +490,21 @@ class ShellyBluTrvBleClient:
                 self._client = None
                 self._connected_source = None
 
+    async def _subscribe_rx(self, ready: asyncio.Event) -> None:
+        """Subscribe once per connection. Bleak removes callbacks on disconnect."""
+        char = self._client.services.get_characteristic(SHELLY_RPC_RX_CTL_UUID)
+        if char is None or not {"notify", "indicate"}.intersection(char.properties):
+            return
+        try:
+            async with asyncio.timeout(3):
+                await self._client.start_notify(
+                    SHELLY_RPC_RX_CTL_UUID, lambda _sender, _data: ready.set()
+                )
+        except (BleakError, OSError, NotImplementedError) as err:
+            _LOGGER.debug("RX_CTL subscription unavailable on %s: %s", self._address, err)
+            return
+        _LOGGER.debug("Subscribed to RX_CTL on %s", self._address)
+
     async def async_rpc_call(
         self,
         method: str,
@@ -490,12 +516,12 @@ class ShellyBluTrvBleClient:
         Protocol:
         1. Write payload length (4-byte big-endian) to TX control characteristic
         2. Write JSON payload (chunked to MTU) to data characteristic
-        3. Poll RX control characteristic until response length is available
+        3. Wait for RX control and read the response length
         4. Read response from data characteristic in chunks
         5. Parse and return JSON response
 
-        Uses polling instead of notifications for RX control, as BLE
-        notifications are unreliable through ESPHome BT proxies.
+        Notifications wake the reader early. Periodic reads cover proxies
+        that cannot subscribe or lose a notification.
         """
         async with self._lock:
             if not self._client or not self._connected:
@@ -525,6 +551,15 @@ class ShellyBluTrvBleClient:
             length_bytes = struct.pack(">I", payload_length)
             await self._async_write(SHELLY_RPC_TX_CTL_UUID, length_bytes)
 
+            # Some TRVs require encryption for both TX_CTL and the RX_CTL
+            # descriptor. Secure the link on TX_CTL before subscribing, but
+            # install the callback before DATA can trigger a response.
+            if self._rx_ready is None:
+                self._rx_ready = asyncio.Event()
+                await self._subscribe_rx(self._rx_ready)
+            ready = self._rx_ready
+            ready.clear()
+
             # Step 2: Write payload to data characteristic (chunked)
             offset = 0
             while offset < payload_length:
@@ -533,61 +568,45 @@ class ShellyBluTrvBleClient:
                 await self._async_write(SHELLY_RPC_DATA_UUID, chunk)
                 offset += chunk_size
 
-            # Step 3: Poll RX control for response length
-            response_length = 0
-            poll_interval = 0.5  # seconds between polls
-            elapsed = 0.0
+            # One deadline for all frames, including stale replies and empty reads.
+            async with asyncio.timeout(timeout):
+                while True:
+                    try:
+                        async with asyncio.timeout(0.5):
+                            await ready.wait()
+                    except TimeoutError:
+                        _LOGGER.debug("Polling RX_CTL after missing notification")
+                    ready.clear()
+                    control = await self._async_read(SHELLY_RPC_RX_CTL_UUID)
+                    if len(control) < 4:
+                        continue
+                    length = struct.unpack_from(">I", control)[0]
+                    if not length:
+                        continue
 
-            while elapsed < timeout:
-                await asyncio.sleep(poll_interval)
-                elapsed += poll_interval
+                    data = bytearray()
+                    while len(data) < length:
+                        chunk = await self._async_read(SHELLY_RPC_DATA_UUID)
+                        if chunk:
+                            data.extend(chunk)
+                        else:
+                            await asyncio.sleep(0.05)
 
-                try:
-                    rx_data = await self._async_read(SHELLY_RPC_RX_CTL_UUID)
-                    if rx_data and len(rx_data) >= 4:
-                        response_length = struct.unpack(">I", rx_data[:4])[0]
-                        if response_length > 0:
-                            _LOGGER.debug(
-                                "RX control: response length = %d (after %.1fs)",
-                                response_length,
-                                elapsed,
-                            )
-                            break
-                except Exception as err:
-                    _LOGGER.debug("Error reading RX control: %s", err)
-
-            if response_length == 0:
-                _LOGGER.error(
-                    "Timeout waiting for RPC response from %s for %s (%.1fs)",
-                    self._address,
-                    method,
-                    elapsed,
-                )
-                return None
-
-            # Step 4: Read response from data characteristic
-            response_data = bytearray()
-            bytes_read = 0
-            while bytes_read < response_length:
-                chunk = await self._async_read(SHELLY_RPC_DATA_UUID)
-                response_data.extend(chunk)
-                bytes_read += len(chunk)
-
-            # Step 5: Parse JSON response
-            response_text = response_data[:response_length].decode("utf-8")
-            _LOGGER.debug("RPC response: %s", response_text)
-
-            response = json.loads(response_text)
-
-            if "error" in response:
-                _LOGGER.error(
-                    "RPC error from %s: %s",
-                    self._address,
-                    response["error"],
-                )
-                return None
-
-            return response.get("result")
+                    response = json.loads(data[:length])
+                    if not isinstance(response, dict):
+                        raise ConnectionError(f"Invalid RPC response for {method}")
+                    if response.get("id") != request_id:
+                        _LOGGER.debug(
+                            "Skipping response id=%r while waiting for %s id=%d",
+                            response.get("id"), method, request_id,
+                        )
+                        continue
+                    if "error" in response:
+                        raise RpcRejectedError(f"{method} failed: {response['error']}")
+                    if "result" not in response:
+                        raise ConnectionError(f"Missing RPC result for {method}")
+                    # A matching null result acknowledges a successful write.
+                    return response["result"]
 
     async def _async_write(self, char_uuid: str, data: bytes) -> None:
         """Write a characteristic, securing the link once if it is rejected.
@@ -647,7 +666,7 @@ class ShellyBluTrvBleClient:
         """Handle a write to a characteristic handle that no longer exists.
 
         A TRV firmware update can rearrange the GATT table (1.4.x -> 1.5.x
-        moved the RPC data characteristic from handle 38 to 80).  ESPHome
+        can move the RPC data characteristic from handle 38 to 88).  ESPHome
         proxies connect with the cached table, so writes keep going to the
         old handle and fail with ATT 0x03 "Write not permitted".  Clear the
         cache, disconnect and raise ConnectionError so the caller's retry
@@ -750,12 +769,10 @@ class ShellyBluTrvBleClient:
         result = await self.async_rpc_call("TRV.GetStatus", {"id": 0})
         status = ShellyBluTrvStatus()
 
-        if result is None:
-            _LOGGER.warning(
-                "TRV.GetStatus returned no result from %s (RPC call failed or timed out)",
-                self._address,
-            )
-            return status
+        if not isinstance(result, dict) or not any(
+            result.get(key) is not None for key in ("pos", "current_C", "target_C")
+        ):
+            raise ConnectionError("TRV.GetStatus returned no usable status")
 
         status.pos = result.get("pos")
         if status.pos is None:
@@ -790,10 +807,10 @@ class ShellyBluTrvBleClient:
 
     async def async_set_target_temperature(self, target_c: float) -> bool:
         """Set target temperature."""
-        result = await self.async_rpc_call(
+        await self.async_rpc_call(
             "TRV.SetTarget", {"id": 0, "target_C": target_c}
         )
-        return result is not None or result is None  # null result = success
+        return True
 
     async def async_set_external_temperature(
         self, temp_c: float | None = None
@@ -802,7 +819,7 @@ class ShellyBluTrvBleClient:
         params: dict[str, Any] = {"id": 0}
         if temp_c is not None:
             params["t_C"] = temp_c
-        result = await self.async_rpc_call("TRV.SetExternalTemperature", params)
+        await self.async_rpc_call("TRV.SetExternalTemperature", params)
         # A null result indicates success for this command
         return True
 
