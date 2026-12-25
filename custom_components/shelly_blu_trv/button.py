@@ -25,17 +25,17 @@ class ShellyBluTrvButtonDescription(ButtonEntityDescription):
 
 
 async def _calibrate(coordinator: ShellyBluTrvCoordinator) -> None:
-    await coordinator.async_rpc_command("TRV.Calibrate", {"id": 0})
+    await coordinator.async_write_command("TRV.Calibrate", {"id": 0})
 
 
 async def _sync_time(coordinator: ShellyBluTrvCoordinator) -> None:
     import time
     utc_now = int(time.time())
-    await coordinator.async_rpc_command("Sys.SetTime", {"unixtime": utc_now, "tz": "UTC0"})
+    await coordinator.async_write_command("Sys.SetTime", {"unixtime": utc_now, "tz": "UTC0"})
 
 
 async def _identify(coordinator: ShellyBluTrvCoordinator) -> None:
-    await coordinator.async_rpc_command("Trv.ShowMessage", {"id": 0, "msg": "HELLO"})
+    await coordinator.async_write_command("Trv.ShowMessage", {"id": 0, "msg": "HELLO"})
 
 
 async def _poll_status(coordinator: ShellyBluTrvCoordinator) -> None:

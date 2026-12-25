@@ -14,6 +14,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
@@ -46,7 +47,10 @@ class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):
     """Climate entity for Shelly BLU TRV."""
 
     _attr_name = None  # Use device name
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    if hasattr(ClimateEntity, "native_temperature_unit"):
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = TRV_MIN_TEMP
     _attr_max_temp = TRV_MAX_TEMP
     _attr_target_temperature_step = TRV_TEMP_STEP
@@ -75,24 +79,26 @@ class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):
         """Update entity attributes from coordinator state."""
         state = self.coordinator.state
 
-        # Current temperature - prefer BTHome (more frequent), fall back to RPC
-        if state.bthome.current_temperature is not None:
-            self._attr_current_temperature = state.bthome.current_temperature
-        elif state.status.current_C is not None:
-            self._attr_current_temperature = state.status.current_C
+        self._attr_min_temp = state.status.min_target_C or TRV_MIN_TEMP
+        self._attr_max_temp = state.status.max_target_C or TRV_MAX_TEMP
 
-        # Target temperature - prefer BTHome, fall back to RPC
-        if state.bthome.target_temperature is not None:
-            self._attr_target_temperature = state.bthome.target_temperature
-        elif state.status.target_C is not None:
-            self._attr_target_temperature = state.status.target_C
+        current = state.bthome.current_temperature
+        target = state.bthome.target_temperature
+        if current is None:
+            current = state.status.current_C
+        if target is None:
+            target = state.status.target_C
+        if hasattr(ClimateEntity, "native_temperature_unit"):
+            self._attr_native_current_temperature = current
+            self._attr_native_target_temperature = target
+        else:
+            self._attr_current_temperature = current
+            self._attr_target_temperature = target
 
-        # HVAC mode - based on whether thermostat is enabled
-        # When valve position is available, we can determine heating action
-        self._attr_hvac_mode = HVACMode.HEAT
-
-        # HVAC action based on valve position
-        if state.status.pos is not None:
+        self._attr_hvac_mode = HVACMode.OFF if state.status.enable is False else HVACMode.HEAT
+        if self._attr_hvac_mode == HVACMode.OFF:
+            self._attr_hvac_action = HVACAction.OFF
+        elif state.status.pos is not None:
             if state.status.pos > 0:
                 self._attr_hvac_action = HVACAction.HEATING
             else:
@@ -121,39 +127,29 @@ class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):
         verified = await self.coordinator.async_set_target_verified(temperature)
 
         if not verified:
-            # Fall back to optimistic update even if verification failed,
-            # so the UI doesn't appear stuck
-            self.coordinator.state.bthome.target_temperature = temperature
-            self.coordinator.state.status.target_C = temperature
+            raise HomeAssistantError(f"Could not verify target temperature {temperature} °C")
 
         self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set HVAC mode."""
-        if hvac_mode == HVACMode.HEAT:
-            await self.coordinator.async_rpc_command(
-                "Trv.SetConfig", {"id": 0, "config": {"enable": True}}
-            )
-        elif hvac_mode == HVACMode.OFF:
-            await self.coordinator.async_rpc_command(
-                "Trv.SetConfig", {"id": 0, "config": {"enable": False}}
-            )
-
-        self._attr_hvac_mode = hvac_mode
-        self.async_write_ha_state()
+        enable = hvac_mode == HVACMode.HEAT
+        await self.coordinator.async_write_command("Trv.SetConfig", {"id": 0, "config": {"enable": enable}})
+        self.coordinator.state.status.enable = enable
+        self._handle_coordinator_update()
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set preset mode."""
         if preset_mode == PRESET_BOOST:
-            await self.coordinator.async_rpc_command(
+            await self.coordinator.async_write_command(
                 "TRV.SetBoost", {"id": 0, "duration": DEFAULT_BOOST_DURATION}
             )
             self.coordinator.state.status.boost_active = True
         elif preset_mode == PRESET_NONE:
             if self.coordinator.state.status.boost_active:
-                await self.coordinator.async_rpc_command(
+                await self.coordinator.async_write_command(
                     "TRV.ClearBoost", {"id": 0}
                 )
             self.coordinator.state.status.boost_active = False
 
-        self.async_write_ha_state()
+        self._handle_coordinator_update()

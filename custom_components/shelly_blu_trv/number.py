@@ -68,7 +68,8 @@ class ShellyBluTrvExternalTemp(ShellyBluTrvEntity, NumberEntity):
             self.coordinator.device_name,
             value,
         )
-        await self.coordinator.async_set_external_temperature(value)
+        if not await self.coordinator.async_set_external_temperature(value):
+            return
 
         self._attr_native_value = value
         self.async_write_ha_state()
@@ -107,8 +108,8 @@ class ShellyBluTrvMinValvePosition(ShellyBluTrvEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Set minimum valve position on the TRV."""
         pos = int(value)
-        await self.coordinator.async_rpc_command(
+        await self.coordinator.async_write_command(
             "Trv.SetConfig", {"id": 0, "config": {"min_valve_position": pos}}
         )
         self.coordinator.state.status.min_valve_position = pos
-        self.async_write_ha_state()
+        self._handle_coordinator_update()

@@ -84,16 +84,16 @@ class ShellyBluTrvSwitch(ShellyBluTrvEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable the feature."""
-        await self.coordinator.async_rpc_command(
+        await self.coordinator.async_write_command(
             "TRV.SetFlag", {"id": 0, "flag": self.entity_description.config_key}
         )
         setattr(self.coordinator.state.status, self.entity_description.config_key, True)
-        self.async_write_ha_state()
+        self._handle_coordinator_update()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable the feature."""
-        await self.coordinator.async_rpc_command(
+        await self.coordinator.async_write_command(
             "TRV.ClearFlag", {"id": 0, "flag": self.entity_description.config_key}
         )
         setattr(self.coordinator.state.status, self.entity_description.config_key, False)
-        self.async_write_ha_state()
+        self._handle_coordinator_update()
