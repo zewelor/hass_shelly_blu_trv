@@ -10,8 +10,9 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_get_config_entry
 
 from . import schedule
@@ -79,7 +80,10 @@ def _timespec(value: str) -> str:
     return " ".join(fields)
 
 
-_ENTRY = {vol.Required("config_entry_id"): str}
+_ENTRY = {
+    vol.Exclusive("valve", "valve"): cv.entity_id_or_uuid,
+    vol.Exclusive("config_entry_id", "valve"): str,  # Existing YAML actions
+}
 _TARGET = {
     vol.Exclusive("target_c", "target"): vol.All(
         schedule.number,
@@ -111,7 +115,18 @@ def async_setup_services(hass: HomeAssistant) -> None:
 
     async def handle(call: ServiceCall) -> ServiceResponse:
         rule = dict(call.data)
-        entry = async_get_config_entry(hass, DOMAIN, rule.pop("config_entry_id"))
+        entry_id = rule.pop("config_entry_id", None)
+        if "valve" in rule:
+            entity = er.async_get(hass).async_get(rule.pop("valve"))
+            if (
+                entity is None
+                or entity.domain != "climate"
+                or entity.platform != DOMAIN
+                or entity.config_entry_id is None
+            ):
+                raise ServiceValidationError("Select a Shelly BLU TRV climate entity.")
+            entry_id = entity.config_entry_id
+        entry = async_get_config_entry(hass, DOMAIN, entry_id)
         coordinator = hass.data[DOMAIN][entry.entry_id]
         params = {"id": 0}
         if "rule_id" in rule:
@@ -150,7 +165,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             DOMAIN,
             name,
             handle,
-            schema,
+            vol.All(schema, cv.has_at_least_one_key("valve", "config_entry_id")),
             supports_response={
                 _LIST: SupportsResponse.ONLY,
                 _ADD: SupportsResponse.OPTIONAL,

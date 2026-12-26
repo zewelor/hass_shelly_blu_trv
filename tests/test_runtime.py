@@ -6,14 +6,15 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-import voluptuous as vol
 from aiohttp import ClientResponse
 from homeassistant import bootstrap, config_entries, loader
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import _load_services_file
 from homeassistant.util.unit_system import METRIC_SYSTEM
+from voluptuous import Invalid
 
 from custom_components import shelly_blu_trv as trv
 from custom_components.shelly_blu_trv import config_flow as cf
@@ -93,6 +94,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.hass = hass
         self.entry = entry
         self.coordinator = coordinator
+        (climate,) = hass.states.async_all("climate")
+        self.valve = climate.entity_id
 
     async def test_setup_poll_and_unload(self):
         hass, entry, coordinator = self.hass, self.entry, self.coordinator
@@ -144,9 +147,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.states.get(firmware.entity_id).state, "off")
         self.coordinator.client.connect.assert_not_awaited()
 
-    async def test_shared_firmware_check_survives_first_valve_unload(self):
+    async def add_hall_valve(self):
         hass = self.hass
-        (first,) = hass.states.async_all("update")
         address = "02:00:00:00:AB:CE"
         device = Mock(address=address, details={})
         info = Mock(address=address, device=device, manufacturer_data={})
@@ -161,6 +163,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
             result = await flow.async_configure(step["flow_id"], {})
             await hass.async_block_till_done()
+        return result["result"]
+
+    async def test_shared_firmware_check_survives_first_valve_unload(self):
+        hass = self.hass
+        (first,) = hass.states.async_all("update")
+        hall = await self.add_hall_valve()
         self.assertEqual(len(hass.states.async_all("update")), 2)
         self.session.get.assert_called_once()
         self.assertTrue(await hass.config_entries.async_unload(self.entry.entry_id))
@@ -175,13 +183,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(remaining.state, "on")
         self.assertEqual(remaining.attributes["latest_version"], "1.5.10")
-        self.assertTrue(
-            await hass.config_entries.async_unload(result["result"].entry_id)
-        )
+        self.assertTrue(await hass.config_entries.async_unload(hall.entry_id))
         self.assertFalse(list(check.async_contexts()))
 
     async def action(self, name, **data):
-        data.setdefault("config_entry_id", self.entry.entry_id)
+        if "config_entry_id" not in data:
+            data.setdefault("valve", self.valve)
         return await self.hass.services.async_call(
             trv.DOMAIN,
             name,
@@ -190,8 +197,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             return_response=name in ("list_schedule_rules", "add_schedule_rule"),
         )
 
-    async def test_schedule_actions_and_unload(self):
-        rpc = self.coordinator.client.async_rpc_call = AsyncMock()
+    async def test_schedule_picker_only_offers_trv_climates(self):
         integration = await loader.async_get_integration(self.hass, trv.DOMAIN)
         actions = await self.hass.async_add_executor_job(
             _load_services_file, integration
@@ -200,7 +206,60 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             set(actions), set(self.hass.services.async_services()[trv.DOMAIN])
         )
         for action in actions.values():
-            self.assertIn("config_entry_id", action["fields"])
+            self.assertNotIn("config_entry_id", action["fields"])
+            valve = action["fields"]["valve"]
+            self.assertTrue(valve["required"])
+            selector = valve["selector"]["entity"]
+            self.assertFalse(selector.get("multiple", False))
+            self.assertEqual(
+                selector["filter"], [{"domain": ["climate"], "integration": trv.DOMAIN}]
+            )
+
+    async def test_schedule_write_only_reaches_selected_valve(self):
+        hall = await self.add_hall_valve()
+        office_rpc = self.coordinator.async_rpc_command = AsyncMock()
+        coordinator = self.hass.data[trv.DOMAIN][hall.entry_id]
+        hall_rpc = coordinator.async_rpc_command = AsyncMock(return_value=None)
+        await self.action(
+            "update_schedule_rule", valve="climate.hall", rule_id=0, enable=False
+        )
+        hall_rpc.assert_awaited_once_with(
+            "Trv.UpdateScheduleRule", {"id": 0, "rule_id": 0, "rule": {"enable": False}}
+        )
+        office_rpc.assert_not_awaited()
+
+    async def test_schedule_target_validation_and_legacy_yaml(self):
+        rpc = self.coordinator.async_rpc_command = AsyncMock(
+            return_value={"schedule_rev": 1, "rules": []}
+        )
+        other = er.async_get(self.hass).async_get_or_create("climate", "demo", "other")
+        for data in (
+            {},
+            {"valve": "climate.unknown"},
+            {"valve": other.entity_id},
+            {"valve": self.hass.states.async_all("sensor")[0].entity_id},
+            {"valve": self.valve, "config_entry_id": self.entry.entry_id},
+        ):
+            with (
+                self.subTest(data=data),
+                self.assertRaises((Invalid, ServiceValidationError)),
+            ):
+                await self.hass.services.async_call(
+                    trv.DOMAIN,
+                    "remove_schedule_rule",
+                    {"rule_id": 0, **data},
+                    blocking=True,
+                )
+        rpc.assert_not_awaited()
+        self.assertEqual(
+            await self.action(
+                "list_schedule_rules", config_entry_id=self.entry.entry_id
+            ),
+            rpc.return_value,
+        )
+
+    async def test_schedule_actions_and_unload(self):
+        rpc = self.coordinator.client.async_rpc_call = AsyncMock()
         spec = "0 30 7 * * MON-FRI"
         rule = {"timespec": spec, "target_C": 20.5, "enable": False}
         rpc.return_value = {"rule_id": 0}
@@ -250,7 +309,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             {"timespec": spec, "target_c": 31},
             {"timespec": spec, "target_c": True},
         ):
-            with self.subTest(data=data), self.assertRaises(vol.Invalid):
+            with self.subTest(data=data), self.assertRaises(Invalid):
                 await self.action("add_schedule_rule", **data)
         for data in (
             {"rule_id": 1},
@@ -258,7 +317,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             {"rule_id": 1.5, "pos": 0},
             {"rule_id": 1, "pos": 0, "target_c": 20},
         ):
-            with self.subTest(data=data), self.assertRaises(vol.Invalid):
+            with self.subTest(data=data), self.assertRaises(Invalid):
                 await self.action("update_schedule_rule", **data)
         self.coordinator.client.connect.assert_not_awaited()
 

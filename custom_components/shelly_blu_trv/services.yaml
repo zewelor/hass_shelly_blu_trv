@@ -2,18 +2,20 @@ list_schedule_rules:
   name: List schedule rules
   description: Return the schedule revision and rules stored on one valve.
   fields:
-    config_entry_id: &entry
+    valve: &valve
       name: Valve
       required: true
       selector:
-        config_entry:
-          integration: shelly_blu_trv
+        entity:
+          filter:
+            - domain: climate
+              integration: shelly_blu_trv
 
 add_schedule_rule:
   name: Add schedule rule
   description: Set either a temperature or a valve position. Returns the new rule ID when requested.
   fields:
-    config_entry_id: *entry
+    valve: *valve
     timespec:
       name: Shelly cron expression
       description: Six fields starting with seconds. Omit leading zeros.
@@ -46,7 +48,7 @@ update_schedule_rule:
   name: Update schedule rule
   description: Change at least one field. Specify at most one of temperature and position.
   fields:
-    config_entry_id: *entry
+    valve: *valve
     rule_id: &rule_id
       name: Rule ID
       description: Use the ID returned by list or add.
@@ -70,5 +72,5 @@ remove_schedule_rule:
   name: Remove schedule rule
   description: Delete one rule from the valve.
   fields:
-    config_entry_id: *entry
+    valve: *valve
     rule_id: *rule_id

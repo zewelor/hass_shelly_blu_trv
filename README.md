@@ -105,13 +105,15 @@ If the TRV is already paired with the selected proxy, skip pairing. Otherwise, w
 ### Schedules stored on the valve
 
 In **Developer Tools → Actions**, select a Shelly BLU TRV action and choose
-one configured valve. In YAML, use its Home Assistant `config_entry_id`.
+one Shelly BLU TRV climate entity. Ignored discoveries have no climate entity
+and stay out of this list. In YAML, use `valve` with the climate entity ID.
+Existing actions using `config_entry_id` still work. Supply only one of these fields.
 For example, set 20.5 °C at 07:30 on weekdays and capture the new rule ID:
 
 ```yaml
 action: shelly_blu_trv.add_schedule_rule
 data:
-  config_entry_id: "REPLACE_WITH_ENTRY_ID"
+  valve: climate.office
   timespec: "0 30 7 * * MON-FRI"
   target_c: 20.5
 response_variable: created
@@ -130,7 +132,7 @@ to `true` to resume it. The time and target stay unchanged.
 ```yaml
 action: shelly_blu_trv.update_schedule_rule
 data:
-  config_entry_id: "REPLACE_WITH_ENTRY_ID"
+  valve: climate.office
   rule_id: 0
   enable: false
 ```
