@@ -9,7 +9,9 @@ from collections.abc import Awaitable
 from datetime import timedelta
 from typing import Any
 
+import voluptuous as vol
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
@@ -25,6 +27,7 @@ from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
 from homeassistant.helpers.device_registry import async_get as dr_async_get
 from homeassistant.helpers.event import async_track_time_interval
 
+from . import schedule
 from .const import POLL_INTERVAL
 from .shelly_ble import (
     RpcRejectedError,
@@ -209,6 +212,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self.base_unique_id = address.replace(":", "").lower()
 
         self.state = ShellyBluTrvState()
+        # None means unknown. Only a confirmed empty list removes all switches.
+        self.schedule_rules: dict[int, dict[str, Any]] | None = None
+        self._listed_revision: int | None = None
         self.state.model = model
         self.state.firmware = firmware
         self.state.mac = address
@@ -394,6 +400,34 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             old.pos,
         )
 
+    def _cache_schedule(self, result: Any) -> None:
+        """Publish only complete snapshots, while holding the device lock."""
+        listing = schedule.LIST_RESPONSE(result)
+        rules = {rule["rule_id"]: rule for rule in listing["rules"]}
+        if len(rules) != len(listing["rules"]):
+            raise vol.Invalid("Duplicate schedule rule ID")
+        self._listed_revision = listing["schedule_rev"]
+        self.schedule_rules = rules
+
+    async def _read_schedule(self) -> None:
+        """Use the current connection without retrying a failed optional read."""
+        try:
+            result = await self._client.async_rpc_call(schedule.LIST, {"id": 0})
+            self._cache_schedule(result)
+        except (BleakError, OSError, ValueError, vol.Invalid) as err:
+            self.schedule_rules = None
+            _LOGGER.warning("Cannot refresh schedules for %s: %s", self.device_name, err)
+
+    async def _sync_schedule(self, revision: int | None) -> None:
+        """Attempt one automatic read per observed revision, including zero."""
+        if revision == self.state.status.schedule_rev:
+            return
+        self.state.status.schedule_rev = revision
+        if revision is None:
+            self.schedule_rules = None
+        elif self.schedule_rules is None or revision != self._listed_revision:
+            await self._read_schedule()
+
     async def _read_metadata(self) -> tuple[dict | None, dict | None]:
         """Reserve None for reads that still need a fresh connection."""
         async def read(request: Awaitable[dict | None]) -> dict:
@@ -485,6 +519,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                                 )
                                 if needs_config:
                                     config, device_info = await self._read_metadata()
+                                await self._sync_schedule(status.schedule_rev)
                             finally:
                                 await self._client.disconnect()
 
@@ -984,6 +1019,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                         await self._client.connect()
                         status = await self._client.async_get_status()
                         self._apply_status(status)
+                        await self._sync_schedule(status.schedule_rev)
                         self.async_update_listeners()
                         await self._client.disconnect()
 
@@ -1147,8 +1183,10 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             )
             return COMMAND_FAILED
 
+        # A replay can duplicate a rule or undo a newer edit during backoff.
+        attempts = 1 if method in schedule.WRITES else MAX_RETRIES
         last_error = None
-        for attempt in range(1, MAX_RETRIES + 1):
+        for attempt in range(1, attempts + 1):
             # Get fresh BLE device reference before each attempt.
             # Raises ConnectionError when the current device reference points at
             # the wrong proxy — skip rather than waste time on a doomed attempt.
@@ -1160,7 +1198,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     "RPC %s attempt %d/%d skipped for %s: %s",
                     method,
                     attempt,
-                    MAX_RETRIES,
+                    attempts,
                     self.device_name,
                     err,
                 )
@@ -1183,6 +1221,13 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     try:
                         await self._client.connect()
                         result = await self._client.async_rpc_call(method, params)
+                        if self.state.status.schedule_rev is not None:
+                            if method == schedule.LIST:
+                                self._cache_schedule(result)
+                                self.async_update_listeners()
+                            elif method in schedule.WRITES:
+                                await self._read_schedule()
+                                self.async_update_listeners()
                         await self._client.disconnect()
                         return result
                     except Exception as err:
@@ -1191,7 +1236,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             "RPC %s attempt %d/%d failed for %s: %s",
                             method,
                             attempt,
-                            MAX_RETRIES,
+                            attempts,
                             self.device_name,
                             err,
                         )
@@ -1201,6 +1246,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             pass
                         if isinstance(err, RpcRejectedError):
                             return COMMAND_FAILED
+                        if method in schedule.WRITES and self.schedule_rules is not None:
+                            self.schedule_rules = None
+                            self.async_update_listeners()
                         if self._is_bond_failure(err):
                             self._auth_failed_at = time.time()
                             _LOGGER.warning(
@@ -1218,14 +1266,14 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     if self._auth_failed_at:
                         return COMMAND_FAILED
 
-            if attempt < MAX_RETRIES:
+            if attempt < attempts:
                 await asyncio.sleep(RETRY_DELAY)
 
         _LOGGER.warning(
-            "RPC %s failed for %s after %d attempts: %s",
+            "RPC %s failed for %s (attempts: %d): %s",
             method,
             self.device_name,
-            MAX_RETRIES,
+            attempts,
             last_error,
         )
         return COMMAND_FAILED

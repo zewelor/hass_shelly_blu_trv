@@ -9,9 +9,12 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import schedule
 from .const import DOMAIN
 from .coordinator import ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
@@ -58,6 +61,103 @@ async def async_setup_entry(
         for description in SWITCH_DESCRIPTIONS
     )
 
+    registry = er.async_get(hass)
+    prefix = f"{coordinator.base_unique_id}-schedule-"
+    known = {
+        item.unique_id
+        for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+        if item.domain == "switch" and item.unique_id.startswith(prefix)
+    }
+    added: set[str] = set()
+
+    @callback
+    def sync_rules() -> None:
+        rules = coordinator.schedule_rules
+        if rules is None:
+            return
+        current = {f"{prefix}{key}": key for key in rules}
+        for uid in known - current.keys():
+            if entity_id := registry.async_get_entity_id("switch", DOMAIN, uid):
+                registry.async_remove(entity_id)
+            added.discard(uid)
+        if new := current.keys() - added:
+            async_add_entities(
+                ScheduleSwitch(coordinator, current[uid], uid) for uid in sorted(new)
+            )
+            added.update(new)
+        known.clear()
+        known.update(current)
+
+    entry.async_on_unload(coordinator.async_add_listener(sync_rules))
+    sync_rules()
+
+
+class ScheduleSwitch(ShellyBluTrvEntity, SwitchEntity):
+    """Enable one cached rule without polling the valve from the dashboard."""
+
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(
+        self, coordinator: ShellyBluTrvCoordinator, rule_id: int, uid: str
+    ) -> None:
+        super().__init__(coordinator)
+        self._rule_id = rule_id
+        self._attr_unique_id = uid
+        self._update_rule()
+
+    @property
+    def suggested_object_id(self) -> str:
+        """Keep entity IDs independent of editable times and targets."""
+        return f"schedule_{self._rule_id}"
+
+    def _update_rule(self) -> None:
+        rule = (self.coordinator.schedule_rules or {}).get(self._rule_id)
+        self._attr_is_on = None if rule is None else rule["enable"]
+        if rule is None:
+            return
+        self._attr_extra_state_attributes = rule
+        target = f"{rule['target_C']} °C" if "target_C" in rule else f"{rule['pos']}%"
+        when = rule["timespec"]
+        fields = when.split()
+        if (
+            len(fields) == 6
+            and fields[0] == "0"
+            and fields[1].isdigit()
+            and fields[2].isdigit()
+            and fields[3:5] == ["*", "*"]
+        ):
+            when = f"{fields[2].zfill(2)}:{fields[1].zfill(2)}"
+            if fields[5] != "*":
+                when += f" {fields[5]}"
+        self._attr_name = f"Schedule {self._rule_id} · {when} · {target}"
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.is_on is not None
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._update_rule()
+        self.async_write_ha_state()
+
+    async def _set_enabled(self, enabled: bool) -> None:
+        if self.is_on is None:
+            raise HomeAssistantError("Schedule unavailable. Run list_schedule_rules.")
+        result = await self.coordinator.async_rpc_command(
+            schedule.UPDATE,
+            {"id": 0, "rule_id": self._rule_id, "rule": {"enable": enabled}},
+        )
+        if result is not None or self.is_on != enabled:
+            raise HomeAssistantError(
+                "Schedule change not confirmed. Run list_schedule_rules before retrying."
+            )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_enabled(False)
+
 
 class ShellyBluTrvSwitch(ShellyBluTrvEntity, SwitchEntity):
     """Switch entity for Shelly BLU TRV."""
@@ -95,5 +195,7 @@ class ShellyBluTrvSwitch(ShellyBluTrvEntity, SwitchEntity):
         await self.coordinator.async_write_command(
             "TRV.ClearFlag", {"id": 0, "flag": self.entity_description.config_key}
         )
-        setattr(self.coordinator.state.status, self.entity_description.config_key, False)
+        setattr(
+            self.coordinator.state.status, self.entity_description.config_key, False
+        )
         self._handle_coordinator_update()

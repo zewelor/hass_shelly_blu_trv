@@ -187,6 +187,21 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.connect = AsyncMock()
         self.client.disconnect = AsyncMock()
 
+    async def test_unchanged_status_does_not_repeat_mismatched_schedule_read(self):
+        self.client.async_get_status = AsyncMock(
+            return_value=ble.ShellyBluTrvStatus(target_C=20, schedule_rev=1)
+        )
+        self.client.async_get_config = AsyncMock(return_value={"min_valve_position": 0})
+        self.client.async_get_device_info = AsyncMock(return_value={})
+        self.client.async_rpc_call = AsyncMock(
+            return_value={"schedule_rev": 2, "rules": []}
+        )
+        await self.c._async_update(None)
+        await self.c._async_update(None)
+        self.client.async_rpc_call.assert_awaited_once_with(
+            "Trv.ListScheduleRules", {"id": 0}
+        )
+
     async def test_status_rejection_is_not_a_bond_failure(self):
         self.client.async_get_status = AsyncMock(
             side_effect=ble.RpcRejectedError("unauthorized")

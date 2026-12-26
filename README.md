@@ -10,6 +10,7 @@ A custom Home Assistant integration for **Shelly BLU TRV** (Thermostatic Radiato
 - **Sensor entities** — battery level, current temperature, target temperature, external temperature, valve position, RSSI
 - **Binary sensor entities** — battery low, not calibrated, not mounted, boost active, override active
 - **Button entities** — calibrate valve, sync time, identify (show message on display)
+- **Local schedules** — manage rules with actions and toggle them on valves reporting a schedule revision
 - **External temperature feed** — number entity to push room temperature from an external sensor to the TRV for more accurate regulation
 - **BTHome advertisements** — passive sensor updates every ~8 seconds without connecting
 - **RPC-over-BLE** — active polling and commands via JSON-RPC 2.0 over GATT
@@ -64,6 +65,77 @@ If the TRV is already paired with the selected proxy, skip pairing. Otherwise, w
 3. Select your discovered TRV or type its Bluetooth MAC address, even if other Shelly devices appear in the list.
 4. Enter a device name
 5. Select the Bluetooth proxy paired with the valve. The integration verifies the device model before creating the entry.
+
+### Schedules stored on the valve
+
+In **Developer Tools → Actions**, select a Shelly BLU TRV action and choose
+one configured valve. In YAML, use its Home Assistant `config_entry_id`.
+For example, set 20.5 °C at 07:30 on weekdays and capture the new rule ID:
+
+```yaml
+action: shelly_blu_trv.add_schedule_rule
+data:
+  config_entry_id: "REPLACE_WITH_ENTRY_ID"
+  timespec: "0 30 7 * * MON-FRI"
+  target_c: 20.5
+response_variable: created
+```
+
+| Action under `shelly_blu_trv` | Additional fields | Response |
+| --- | --- | --- |
+| `list_schedule_rules` | None | Required. `schedule_rev` and `rules` with `rule_id`, `enable`, `timespec` and `target_C` or `pos` |
+| `add_schedule_rule` | `timespec` and either `target_c` (5–30 °C) or integer `pos` (0–100%). Optional `enable` defaults to true on the valve | Optional. `created.rule_id` in the example |
+| `update_schedule_rule` | `rule_id` and at least one changed field from add. Use only one target per call | None |
+| `remove_schedule_rule` | `rule_id` from list or add | None |
+
+To pause a single rule, use its ID from `list_schedule_rules`. Set `enable`
+to `true` to resume it. The time and target stay unchanged.
+
+```yaml
+action: shelly_blu_trv.update_schedule_rule
+data:
+  config_entry_id: "REPLACE_WITH_ENTRY_ID"
+  rule_id: 0
+  enable: false
+```
+
+Use six [Shelly cron](https://github.com/mongoose-os-libs/cron) fields
+(seconds, minutes, hours, day, month, weekday) without leading zeros.
+Lists, ascending ranges, wildcard intervals and uppercase three-letter month
+and weekday names are supported. The [TRV API](https://shelly-api-docs.shelly.cloud/docs-ble/Devices/BLU_ZB/trv/#trvaddschedulerule)
+documents ten slots. If a change is unconfirmed, **list rules before retrying**.
+The valve may have applied the change even if its reply was lost. The integration
+retries schedule reads automatically, but sends each change only once. If any returned
+rule is malformed, the list action fails instead of returning a partial schedule.
+
+#### Schedule switches on a dashboard
+
+When `TRV.GetStatus` reports a non-negative integer `schedule_rev` (including
+zero), the integration creates a switch for each rule. The name shows the rule
+ID, time and target. Add the switches to a native Entities card using the
+entity IDs from your valve. For example:
+
+```yaml
+type: entities
+title: Office schedules
+show_header_toggle: false
+entities:
+  - switch.office_schedule_0
+  - switch.office_schedule_1
+```
+
+The card reads the in-memory cache. There is no separate polling timer.
+The first supported status and subsequent revision changes trigger a list
+read on the existing BLE connection. Schedule writes also refresh the list on
+that connection. Changes made elsewhere appear after a status poll reports
+the new revision. If a refresh fails, switches become unavailable. Run
+`list_schedule_rules` to refresh manually without waiting for a new revision.
+Valves without a revision still have the actions, with no automatic list reads.
+
+Hardware verification is pending. Shelly describes scheduling with a BLU
+Gateway. Direct BLE firmware support, clock accuracy, local time and daylight
+saving behavior, and execution of position rules in the current thermostat
+mode remain unverified. These actions do not set the valve clock.
 
 ### External temperature feed
 

@@ -118,6 +118,7 @@ class ShellyBluTrvStatus:
     pos: int | None = None  # valve position 0-100%
     current_C: float | None = None
     target_C: float | None = None
+    schedule_rev: int | None = None
     steps: int | None = None
     not_calibrated: bool = False
     not_mounted: bool = False
@@ -785,6 +786,9 @@ class ShellyBluTrvBleClient:
         status.current_C = result.get("current_C")
         status.target_C = result.get("target_C")
         status.steps = result.get("steps")
+        revision = result.get("schedule_rev")
+        if type(revision) is int and revision >= 0:
+            status.schedule_rev = revision
         errors = result.get("errors", [])
         status.not_calibrated = "not_calibrated" in errors
         status.not_mounted = "not_mounted" in errors
