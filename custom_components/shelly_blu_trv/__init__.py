@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -25,6 +26,7 @@ from .const import (
 )
 from .coordinator import ShellyBluTrvCoordinator
 from .services import async_setup_services
+from .update import setup_firmware
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -32,8 +34,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register actions once, independently of entry reloads."""
+    """Register actions and firmware checks independently of entry reloads."""
     async_setup_services(hass)
+    setup_firmware(hass)
     return True
 
 
@@ -43,6 +46,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     device_name = entry.data[CONF_DEVICE_NAME]
     model = entry.data.get(CONF_DEVICE_MODEL)
     firmware = entry.data.get(CONF_DEVICE_FW)
+    # The config entry contains the pairing-time version. Subsequent BLE polls
+    # record the latest observed version in HA's device registry.
+    connection = (dr.CONNECTION_BLUETOOTH, address)
+    for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id):
+        if connection in device.connections and device.sw_version:
+            firmware = device.sw_version
+            break
 
     _LOGGER.debug("Setting up Shelly BLU TRV: %s (%s)", device_name, address)
 

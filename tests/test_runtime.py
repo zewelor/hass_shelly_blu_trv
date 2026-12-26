@@ -2,10 +2,12 @@
 
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import voluptuous as vol
+from aiohttp import ClientResponse
 from homeassistant import bootstrap, config_entries, loader
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant
@@ -15,6 +17,7 @@ from homeassistant.util.unit_system import METRIC_SYSTEM
 
 from custom_components import shelly_blu_trv as trv
 from custom_components.shelly_blu_trv import config_flow as cf
+from custom_components.shelly_blu_trv import update
 from custom_components.shelly_blu_trv.shelly_ble import (
     RpcRejectedError,
     ShellyBluTrvStatus,
@@ -65,8 +68,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         ).return_value
         client.async_get_device_info.return_value = {
             "model": "BluTRV",
-            "fw_id": "1.5.2",
+            "fw_id": "20261001-124000/v1.5.1@abcdef01",
         }
+        self.session = self.enterContext(
+            patch.object(update, "async_get_clientsession")
+        ).return_value
+        response = Mock(spec=ClientResponse)
+        self.session.get.return_value.__aenter__.return_value = response
+        response.text = AsyncMock(return_value="20261118-081429/v1.5.2@1cf4e423\n")
         flow = hass.config_entries.flow
         step = await flow.async_init(trv.DOMAIN, context={"source": "user"})
         step = await flow.async_configure(
@@ -87,6 +96,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_poll_and_unload(self):
         hass, entry, coordinator = self.hass, self.entry, self.coordinator
+        (firmware,) = hass.states.async_all("update")
+        self.assertEqual(firmware.state, "on")
+        self.assertEqual(firmware.attributes["installed_version"], "1.5.1")
+        self.assertEqual(firmware.attributes["latest_version"], "1.5.2")
+        self.assertEqual(firmware.attributes["supported_features"], 0)
+        self.assertEqual(
+            self.session.get.call_args.args[0],
+            "https://repo.shelly.cloud/firmware/BLE_DEVICES/SBTR-001AEU.txt",
+        )
         coordinator.client.async_get_status = AsyncMock(
             return_value=ShellyBluTrvStatus(target_C=20, current_C=19, pos=30)
         )
@@ -101,8 +119,66 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         (climate,) = hass.states.async_all("climate")
         self.assertEqual(climate.attributes["temperature"], 20)
         self.assertEqual(climate.attributes["current_temperature"], 19)
+        self.assertEqual(hass.states.get(firmware.entity_id).state, "off")
+        self.session.get.assert_called_once()
         self.assertTrue(await hass.config_entries.async_unload(entry.entry_id))
         self.assertNotIn(entry.entry_id, hass.data[trv.DOMAIN])
+        self.assertTrue(await hass.config_entries.async_setup(entry.entry_id))
+        await hass.async_block_till_done()
+        reloaded = hass.states.get(firmware.entity_id)
+        self.assertEqual(reloaded.attributes["installed_version"], "1.5.2")
+        self.assertEqual(reloaded.state, "off")
+
+    async def test_firmware_repository_failure_and_recovery(self):
+        hass = self.hass
+        check = hass.data[update.DATA_FIRMWARE]
+        self.assertEqual(check.update_interval, timedelta(days=1))
+        (firmware,) = hass.states.async_all("update")
+        response = self.session.get.return_value.__aenter__.return_value
+        response.text.side_effect = [TimeoutError(), "<html>error</html>", "1.5.0"]
+        with self.assertLogs(update.__name__, level="ERROR"):
+            for _ in range(2):
+                await check.async_refresh()
+                self.assertEqual(hass.states.get(firmware.entity_id).state, "unknown")
+        await check.async_refresh()
+        self.assertEqual(hass.states.get(firmware.entity_id).state, "off")
+        self.coordinator.client.connect.assert_not_awaited()
+
+    async def test_shared_firmware_check_survives_first_valve_unload(self):
+        hass = self.hass
+        (first,) = hass.states.async_all("update")
+        address = "02:00:00:00:AB:CE"
+        device = Mock(address=address, details={})
+        info = Mock(address=address, device=device, manufacturer_data={})
+        with (
+            patch.object(cf, "async_discovered_service_info", return_value=[info]),
+            patch.object(trv, "async_ble_device_from_address", return_value=device),
+        ):
+            flow = hass.config_entries.flow
+            step = await flow.async_init(trv.DOMAIN, context={"source": "user"})
+            step = await flow.async_configure(
+                step["flow_id"], {CONF_ADDRESS: address, "name": "Hall"}
+            )
+            result = await flow.async_configure(step["flow_id"], {})
+            await hass.async_block_till_done()
+        self.assertEqual(len(hass.states.async_all("update")), 2)
+        self.session.get.assert_called_once()
+        self.assertTrue(await hass.config_entries.async_unload(self.entry.entry_id))
+        check = hass.data[update.DATA_FIRMWARE]
+        response = self.session.get.return_value.__aenter__.return_value
+        response.text.return_value = "20261201-120000/v1.5.10@abcd1234"
+        await check.async_refresh()
+        (remaining,) = (
+            state
+            for state in hass.states.async_all("update")
+            if state.entity_id != first.entity_id
+        )
+        self.assertEqual(remaining.state, "on")
+        self.assertEqual(remaining.attributes["latest_version"], "1.5.10")
+        self.assertTrue(
+            await hass.config_entries.async_unload(result["result"].entry_id)
+        )
+        self.assertFalse(list(check.async_contexts()))
 
     async def action(self, name, **data):
         data.setdefault("config_entry_id", self.entry.entry_id)

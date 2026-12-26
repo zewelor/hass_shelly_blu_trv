@@ -16,6 +16,19 @@ A custom Home Assistant integration for **Shelly BLU TRV** (Thermostatic Radiato
 - **RPC-over-BLE** — active polling and commands via JSON-RPC 2.0 over GATT
 - **Multi-device support** — each TRV is a separate config entry, connections are serialized to avoid overwhelming the BT proxy
 
+### Firmware notifications
+
+Home Assistant shows a firmware update for each valve when a newer release is
+available. Install it manually with Shelly BLE Debug. The next successful device
+information poll picks up the new version, normally within an hour.
+
+While at least one Firmware entity is enabled, the integration checks Shelly's
+[BLU TRV version file](https://repo.shelly.cloud/firmware/BLE_DEVICES/SBTR-001AEU.txt)
+at startup and once a day. All valves share the request. It sends no device
+identifiers and adds no Bluetooth traffic. If the check fails, the firmware
+update status is unknown and local heating controls keep working. Disable the
+Firmware entity on every valve to turn off these checks.
+
 ## Requirements
 
 - Home Assistant 2024.1.0 or newer
@@ -24,6 +37,19 @@ A custom Home Assistant integration for **Shelly BLU TRV** (Thermostatic Radiato
   - HA's built-in Bluetooth adapter also works if the machine running HA has one
 
 ## Installation
+
+### Home Assistant Marketplace
+
+1. Open **Settings → Marketplace → Add from link**. Connect GitHub if prompted.
+2. Enter `https://github.com/zewelor/hass_shelly_blu_trv` and select **Add**.
+3. On the repository page, open the three-dot menu and select **Install another version**.
+   Choose the tagged beta you want. The default branch may be older than the beta.
+4. Restart Home Assistant after updating. Keep your existing valve entries.
+5. For future betas, open the repository device under **Settings → Devices & services
+   → Marketplace**. Enable the **Pre-release** entity and turn on its switch.
+
+Marketplace updates the integration. The Firmware entities report updates for
+the valves themselves. See the [Marketplace guide](https://www.home-assistant.io/integrations/marketplace/).
 
 ### Beta from this fork
 
