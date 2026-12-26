@@ -636,7 +636,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     if self._auth_paused():
                         _LOGGER.debug(
                             "Skipping poll for %s: auth failure %.0f min ago, retrying after %d min "
-                            "(save integration options to reset sooner)",
+                            "(press Reconnect Bluetooth while bLE is flashing to retry now)",
                             self.device_name,
                             (time.time() - self._auth_failed_at) / 60,
                             self._auth_retry_interval // 60,
@@ -833,8 +833,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             (
                 f"**{self.device_name}** could not establish a secure Bluetooth connection. "
                 f"The integration waits {self._auth_retry_interval // 60} min before retrying.\n\n"
-                "If this persists, put this TRV in BLE pairing mode and reload its "
-                "Home Assistant entry while bLE is flashing. Then press **Refresh status**."
+                "If this persists, put this TRV in BLE pairing mode and press "
+                "**Reconnect Bluetooth** on its device page while bLE is flashing."
             ),
             title=f"Shelly BLU TRV: Bluetooth authentication failed ({self.device_name})",
             notification_id=self._bond_notification_id,
@@ -884,6 +884,31 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         """Manually trigger a full status poll and notify entities."""
         await self._async_update(None)
         self.async_update_listeners()
+
+    async def async_reconnect(self) -> None:
+        """Allow one explicit status read during the TRV's pairing window."""
+        await _shielded(self._async_reconnect_impl())
+
+    async def _async_reconnect_impl(self) -> None:
+        """Keep the authentication pause in effect until status is confirmed."""
+        async with self._device_lock:
+            try:
+                self._refresh_ble_device()
+                async with _get_proxy_semaphore(self._resolve_proxy_source()):
+                    try:
+                        await self._client.connect()
+                        status = await self._client.async_get_status()
+                        self._apply_status(status)
+                        self._auth_failed_at = 0
+                    finally:
+                        await self._client.disconnect()
+            except Exception as err:
+                self._retry_transport_error(err)
+                raise HomeAssistantError(
+                    f"Could not read {self.device_name} over Bluetooth. Check the proxy "
+                    "and press Reconnect Bluetooth while bLE is flashing on the valve."
+                ) from err
+            self.async_update_listeners()
 
     async def _async_startup_probe_impl(self) -> None:
         """Attempt a single BLE connection immediately after setup.
@@ -1244,7 +1269,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                         _LOGGER.warning(
                             "Cannot execute RPC %s for %s: "
                             "auth failure %.0f min ago, retrying after %d min "
-                            "(save integration options to reset sooner)",
+                            "(press Reconnect Bluetooth while bLE is flashing to retry now)",
                             method,
                             self.device_name,
                             (time.time() - self._auth_failed_at) / 60,

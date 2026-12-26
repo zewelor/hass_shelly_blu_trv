@@ -42,6 +42,10 @@ async def _poll_status(coordinator: ShellyBluTrvCoordinator) -> None:
     await coordinator.async_poll_status()
 
 
+async def _reconnect(coordinator: ShellyBluTrvCoordinator) -> None:
+    await coordinator.async_reconnect()
+
+
 BUTTON_DESCRIPTIONS: list[ShellyBluTrvButtonDescription] = [
     ShellyBluTrvButtonDescription(
         key="calibrate",
@@ -69,6 +73,13 @@ BUTTON_DESCRIPTIONS: list[ShellyBluTrvButtonDescription] = [
         icon="mdi:refresh",
         entity_category=EntityCategory.DIAGNOSTIC,
         press_fn=_poll_status,
+    ),
+    ShellyBluTrvButtonDescription(
+        key="reconnect",
+        translation_key="reconnect",
+        icon="mdi:bluetooth-connect",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        press_fn=_reconnect,
     ),
 ]
 

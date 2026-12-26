@@ -87,6 +87,12 @@
       },
       "identify": {
         "name": "Identify"
+      },
+      "poll_status": {
+        "name": "Refresh status"
+      },
+      "reconnect": {
+        "name": "Reconnect Bluetooth"
       }
     },
     "number": {

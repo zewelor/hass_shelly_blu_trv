@@ -133,6 +133,35 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reloaded.attributes["installed_version"], "1.5.2")
         self.assertEqual(reloaded.state, "off")
 
+    async def test_reconnect_button_reads_status_during_pause_without_writes(self):
+        hass, coordinator = self.hass, self.coordinator
+        client = coordinator.client
+        client.async_get_status = AsyncMock(side_effect=ConnectionError("Insufficient encryption"))
+        client.async_rpc_call = AsyncMock()
+        await coordinator.async_poll_status()
+        self.assertTrue(coordinator._auth_paused())
+
+        async def press(key):
+            entity_id = er.async_get(hass).async_get_entity_id(
+                "button", trv.DOMAIN, f"{coordinator.base_unique_id}-{key}"
+            )
+            self.assertIsNotNone(entity_id, key)
+            await hass.services.async_call(
+                "button", "press", {"entity_id": entity_id}, blocking=True
+            )
+
+        await press("poll_status")
+        client.connect.assert_awaited_once()
+        client.async_get_status.side_effect = None
+        client.async_get_status.return_value = ShellyBluTrvStatus(pos=25, target_C=21)
+        await press("reconnect")
+        self.assertFalse(coordinator._auth_paused())
+        self.assertEqual(hass.states.get(self.valve).attributes["temperature"], 21)
+        self.assertEqual(client.async_get_status.await_count, 2)
+        self.assertEqual(client.disconnect.await_count, 2)
+        client.async_rpc_call.assert_not_awaited()
+        self.assertIs(hass.data[trv.DOMAIN][self.entry.entry_id], coordinator)
+
     async def test_quick_temperature_steps_only_verify_the_last_target(self):
         client = self.coordinator.client
         target = 19.0

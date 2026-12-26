@@ -9,7 +9,7 @@ A custom Home Assistant integration for **Shelly BLU TRV** (Thermostatic Radiato
 - **Climate entity** — set target temperature, switch between heat/off modes, activate boost preset
 - **Sensor entities** — battery level, current temperature, target temperature, external temperature, valve position, RSSI
 - **Binary sensor entities** — battery low, not calibrated, not mounted, boost active, override active
-- **Button entities** — calibrate valve, sync time, identify (show message on display)
+- **Button entities** — calibrate valve, sync time, identify, refresh status and reconnect Bluetooth
 - **Local schedules** — manage rules with actions and toggle them on valves reporting a schedule revision
 - **External temperature feed** — number entity to push room temperature from an external sensor to the TRV for more accurate regulation
 - **BTHome advertisements** — passive sensor updates every ~8 seconds without connecting
@@ -68,7 +68,8 @@ Identical requests share an operation. When you tap several times, a new target
 replaces pending temperature steps without reporting each skipped step as a
 failure. Home Assistant still reports an error if it cannot verify the final
 target. During a Bluetooth authentication pause, the error shows how many
-minutes to wait before trying again.
+minutes to wait before trying again. For manual recovery while the valve is
+in pairing mode, see [Bluetooth authentication failed](#bluetooth-authentication-failed).
 
 For heat/off, boost, minimum valve position, silent mode and floor heating, a
 new request replaces an unsent command for the same setting on that valve.
@@ -247,9 +248,22 @@ before a successful pairing or status read pauses Bluetooth requests for 5 minut
 without a notification. If authentication fails again before either succeeds,
 the integration notifies you and pauses requests for 30 minutes.
 
-If control still fails after the retry delay, put the affected TRV in [BLE pairing mode](#pairing).
-While `bLE` flashes, reload just its entry in Home Assistant and press **Refresh status**.
-A disconnect (error 19) alone does not mean you need to reset the TRV or proxy.
+If control still fails, open the valve's device page in Home Assistant and
+put that valve in [BLE pairing mode](#pairing). While `bLE` flashes, press
+**Reconnect Bluetooth** once under **Diagnostic**. This requests one status
+read through the selected proxy, even during a pause. A valid reply updates
+the valve state and clears the pause. The button leaves the clock, target
+temperature and schedules alone. There is no need to reload the entry.
+Keep **Refresh status** for routine use. It respects the pause.
+
+To investigate a failure, choose **Download diagnostics** on the integration
+entry before reloading it or restarting Home Assistant. The `first_pair_failure`
+field records the first failed pairing attempt in the latest series of failed
+connections. It includes the UTC time, GATT code, exception type and pairing
+code when available. After a successful pairing or status read it stays in
+memory with a recovery timestamp until the next failure. A successful retry
+on the same link produces no new record. A disconnect alone does not show
+whether either device deleted its pairing.
 
 ### TRV supports max 4 bonded peers
 

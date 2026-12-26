@@ -12,6 +12,7 @@ import re
 import struct
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from bleak import BleakClient
@@ -36,6 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 # that is not encrypted: 0x05 Insufficient Authentication, 0x0F Insufficient
 # Encryption.  ESPHome proxies report them as "... error=15 description=...".
 _INSUFFICIENT_SECURITY_RE = re.compile(r"\berror=(5|15)\b")
+_PAIR_ERROR_RE = re.compile(r"\bPairing failed due to error: (-?\d+)\b")
 
 # ATT 0x03 "Write not permitted": the cached GATT handle points at a different
 # characteristic after a firmware update.
@@ -317,6 +319,7 @@ class ShellyBluTrvBleClient:
         self._last_pair_failed = False  # pair() failed on the current connection
         self._link_secured_before = False  # pair() has succeeded this session
         self._pair_failures_in_a_row = 0
+        self.first_pair_failure: dict[str, int | str | None] | None = None
 
     @property
     def address(self) -> str:
@@ -703,7 +706,8 @@ class ShellyBluTrvBleClient:
         bond is fine and the next attempt succeeds.  Returns True if the
         caller should retry the operation.
         """
-        if self._pair_attempted or not _INSUFFICIENT_SECURITY_RE.search(str(err)):
+        security_error = _INSUFFICIENT_SECURITY_RE.search(str(err))
+        if self._pair_attempted or not security_error:
             return False
         self._pair_attempted = True
         _LOGGER.debug(
@@ -712,6 +716,7 @@ class ShellyBluTrvBleClient:
             self._proxy_source(),
             err,
         )
+        previous_failure = self.first_pair_failure
         for attempt in (1, 2):
             try:
                 # The ESPHome backend returns None and raises BleakError when
@@ -725,9 +730,21 @@ class ShellyBluTrvBleClient:
                     attempt,
                     pair_err,
                 )
+                # Save before waiting: the caller's deadline can cancel the retry.
+                if attempt == 1 and (
+                    previous_failure is None or "recovered_at_utc" in previous_failure
+                ):
+                    code = _PAIR_ERROR_RE.search(str(pair_err))
+                    self.first_pair_failure = {
+                        "time_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+                        "gatt_error": int(security_error[1]),
+                        "pairing_error": int(code[1]) if code else None,
+                        "error_type": type(pair_err).__name__,
+                    }
                 if attempt == 1 and self._client.is_connected:
                     await asyncio.sleep(PAIR_RETRY_DELAY)
-                    continue
+                    if self._client.is_connected:
+                        continue
                 self._last_pair_failed = True
                 self._pair_failures_in_a_row += 1
                 return False
@@ -738,8 +755,18 @@ class ShellyBluTrvBleClient:
             )
             self._link_secured_before = True
             self._pair_failures_in_a_row = 0
+            # A successful same-link retry is not a new failure series.
+            self.first_pair_failure = previous_failure
+            self._record_recovery()
             return True
         return False
+
+    def _record_recovery(self) -> None:
+        """Close the diagnostic record independently of the retry counters."""
+        if self.first_pair_failure is not None:
+            self.first_pair_failure.setdefault(
+                "recovered_at_utc", datetime.now(UTC).isoformat(timespec="seconds")
+            )
 
     @property
     def transient_pair_failure(self) -> bool:
@@ -809,6 +836,8 @@ class ShellyBluTrvBleClient:
             status.override_started_at = override.get("started_at")
             status.override_duration = override.get("duration")
 
+        # A bonded proxy can return status without calling pair() at all.
+        self._record_recovery()
         return status
 
     async def async_set_target_temperature(self, target_c: float) -> bool:

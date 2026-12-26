@@ -4,6 +4,7 @@ import asyncio
 import errno
 import json
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
 from bleak_retry_connector import BleakConnectionError, BleakOutOfConnectionSlotsError
@@ -17,6 +18,9 @@ from custom_components.shelly_blu_trv import shelly_ble as ble
 from custom_components.shelly_blu_trv.climate import ShellyBluTrvClimate
 from custom_components.shelly_blu_trv.const import DOMAIN
 from custom_components.shelly_blu_trv.coordinator import COMMAND_FAILED
+from custom_components.shelly_blu_trv.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 
 
 class RpcTests(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +41,104 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
             body = json.dumps(frame).encode()
             chunks.extend([len(body).to_bytes(4, "big"), body[:8], body[8:]])
         self.client._client.read_gatt_char.side_effect = chunks
+
+    async def test_first_pair_failure_survives_retries_in_diagnostics(self):
+        entry = Mock(entry_id="entry")
+        hass = Mock(data={DOMAIN: {"entry": Mock(client=self.client)}})
+        backend = self.client._client
+        backend.is_connected = True
+        backend.pair.side_effect = [
+            ble.BleakError("private address: Pairing failed due to error: 80"),
+            ble.BleakError("private address is not connected"),
+            TimeoutError(),
+            TimeoutError(),
+        ]
+        with patch.object(ble, "PAIR_RETRY_DELAY", 0):
+            for code in (5, 15):
+                self.client._pair_attempted = False  # Fresh connection
+                denied = ble.BleakError(f"private GATT error={code}")
+                self.assertFalse(await self.client._async_secure_link(denied))
+        data = await async_get_config_entry_diagnostics(hass, entry)
+        failure = data["first_pair_failure"]
+        self.assertEqual(failure["gatt_error"], 5)
+        self.assertEqual(failure["pairing_error"], 80)
+        self.assertIsNotNone(datetime.fromisoformat(failure["time_utc"]).tzinfo)
+        self.assertNotIn("private", json.dumps(data))
+        self.assertEqual(backend.pair.await_count, 4)
+
+    async def test_pair_retry_on_live_link_can_recover_without_a_failure_record(self):
+        backend = self.client._client
+        backend.is_connected = True
+        backend.pair.side_effect = [ble.BleakError("Pairing failed due to error: 80"), None]
+        with patch.object(ble, "PAIR_RETRY_DELAY", 0):
+            self.assertTrue(await self.client._async_secure_link(ble.BleakError("error=15")))
+        self.assertEqual(backend.pair.await_count, 2)
+        self.assertIsNone(self.client.first_pair_failure)
+
+    async def test_status_without_pairing_ends_the_failure_series(self):
+        backend = self.client._client
+        backend.is_connected = False
+        backend.pair.side_effect = [ble.BleakError("Pairing failed due to error: 80"), TimeoutError()]
+        self.assertFalse(await self.client._async_secure_link(ble.BleakError("error=5")))
+        self.client._pair_attempted = False
+        backend.is_connected = True
+        self.responses({"id": 7, "result": {"pos": 25}})
+        self.assertEqual((await self.client.async_get_status()).pos, 25)
+        backend.pair.assert_awaited_once()
+        self.assertEqual(self.client.first_pair_failure["pairing_error"], 80)
+        self.assertIn("recovered_at_utc", self.client.first_pair_failure)
+
+        backend.is_connected = False
+        self.assertFalse(await self.client._async_secure_link(ble.BleakError("error=15")))
+        self.assertNotIn("recovered_at_utc", self.client.first_pair_failure)
+        self.assertEqual(self.client.first_pair_failure["gatt_error"], 15)
+        self.assertEqual(self.client.first_pair_failure["error_type"], "TimeoutError")
+        self.assertIsNone(self.client.first_pair_failure["pairing_error"])
+
+    async def test_cancelling_a_pair_retry_preserves_the_original_denial(self):
+        backend = self.client._client
+        backend.is_connected = True
+        retrying = asyncio.Event()
+
+        async def pair():
+            if backend.pair.await_count == 1:
+                raise ble.BleakError("Pairing failed due to error: 80")
+            retrying.set()
+            await asyncio.Future()
+
+        backend.pair.side_effect = pair
+        with patch.object(ble, "PAIR_RETRY_DELAY", 0):
+            task = asyncio.create_task(self.client._async_secure_link(ble.BleakError("error=5")))
+            await asyncio.wait_for(retrying.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNotNone(self.client.first_pair_failure)
+        self.assertEqual(self.client.first_pair_failure["pairing_error"], 80)
+
+    async def test_disconnect_during_pair_retry_delay(self):
+        backend = self.client._client
+        backend.is_connected = True
+        denied = ble.BleakError(
+            "Bluetooth GATT Error handle=88 error=5 description=Insufficient authentication"
+        )
+        backend.write_gatt_char.side_effect = [None, denied]
+
+        async def fail_pair():
+            asyncio.get_running_loop().call_soon(setattr, backend, "is_connected", False)
+            raise ble.BleakError("Pairing failed due to error: 80")
+
+        backend.pair.side_effect = fail_pair
+        with (
+            patch.object(ble, "PAIR_RETRY_DELAY", 0),
+            self.assertRaises(ble.BleakError) as raised,
+        ):
+            await self.client.async_get_status()
+        self.assertIs(raised.exception, denied)
+        backend.pair.assert_awaited_once()
+        self.assertEqual(self.client.first_pair_failure["pairing_error"], 80)
+        self.assertEqual(backend.write_gatt_char.await_count, 2)
+        self.assertEqual(backend.write_gatt_char.await_args.args[0], ble.SHELLY_RPC_DATA_UUID)
 
     async def test_notifications_wake_two_calls_on_one_link(self):
         backend = self.client._client
@@ -312,6 +414,25 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await self.c.async_poll_status()
         self.client.async_get_status.assert_awaited_once()
 
+    async def test_failed_reconnect_leaves_ordinary_requests_paused(self):
+        self.c._auth_failed_at = co.time.time()
+        self.client.async_get_status = AsyncMock(side_effect=ConnectionError("link dropped"))
+        self.client.async_rpc_call = AsyncMock()
+        with self.assertRaisesRegex(HomeAssistantError, "Bluetooth"):
+            await self.c.async_reconnect()
+        await self.c.async_poll_status()
+        result = await self.c.async_rpc_command("TRV.GetStatus", {"id": 0})
+        self.assertIs(result, COMMAND_FAILED)
+        self.client.connect.assert_awaited_once()
+        self.client.disconnect.assert_awaited_once()
+        self.client.async_rpc_call.assert_not_awaited()
+
+    async def test_reconnect_respects_preferred_proxy(self):
+        self.c._refresh_ble_device.side_effect = ConnectionError("wrong proxy")
+        with self.assertRaisesRegex(HomeAssistantError, "proxy"):
+            await self.c.async_reconnect()
+        self.client.connect.assert_not_awaited()
+
     async def test_dropped_link_retries_the_read_without_an_auth_notice(self):
         for error in (
             OSError(errno.ENODEV, "No such device"),
@@ -481,6 +602,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             await self.c._async_update(None)
         message = create.call_args.args[1]
         self.assertIn("5 min", message)
+        self.assertIn("Reconnect Bluetooth", message)
         self.assertNotIn("259", message)
         self.assertNotIn("factory", message.lower())
         self.assertNotIn("required", create.call_args.kwargs["title"].lower())
