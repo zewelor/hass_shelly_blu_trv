@@ -64,7 +64,11 @@ status and scheduled configuration and device information reads.
 When you set a target temperature, the integration waits two seconds for the
 valve to apply it, then checks the target on the same connection. If the reply
 is lost, it reads the target after reconnecting before deciding whether to resend.
-Identical requests share an operation. A new target replaces any pending writes.
+Identical requests share an operation. When you tap several times, a new target
+replaces pending temperature steps without reporting each skipped step as a
+failure. Home Assistant still reports an error if it cannot verify the final
+target. During a Bluetooth authentication pause, the error shows how many
+minutes to wait before trying again.
 
 For heat/off, boost, minimum valve position, silent mode and floor heating, a
 new request replaces an unsent command for the same setting on that valve.

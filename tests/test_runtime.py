@@ -1,5 +1,6 @@
 """Load a real HA config entry and its entity platforms with the radio mocked."""
 
+import asyncio
 import tempfile
 import unittest
 from datetime import timedelta
@@ -131,6 +132,52 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         reloaded = hass.states.get(firmware.entity_id)
         self.assertEqual(reloaded.attributes["installed_version"], "1.5.2")
         self.assertEqual(reloaded.state, "off")
+
+    async def test_quick_temperature_steps_only_verify_the_last_target(self):
+        client = self.coordinator.client
+        target = 19.0
+        connecting = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def connect():
+            connecting.set()
+            await resume.wait()
+
+        async def write(method, params):
+            nonlocal target
+            target = params["target_C"]
+
+        client.connect.side_effect = connect
+        client.async_rpc_call = AsyncMock(side_effect=write)
+        client.async_get_status = AsyncMock(
+            side_effect=lambda: ShellyBluTrvStatus(target_C=target)
+        )
+
+        async def set_temperature(value):
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {"entity_id": self.valve, "temperature": value},
+                blocking=True,
+            )
+
+        async with asyncio.timeout(15):
+            first = asyncio.create_task(set_temperature(19.5))
+            try:
+                await connecting.wait()
+                previous = self.coordinator._target_request
+                last = asyncio.create_task(set_temperature(20))
+                await previous.wake.wait()
+            finally:
+                resume.set()
+            results = await asyncio.gather(first, last, return_exceptions=True)
+
+        client.async_rpc_call.assert_awaited_once_with(
+            "TRV.SetTarget", {"id": 0, "target_C": 20}
+        )
+        client.async_get_status.assert_awaited_once()
+        self.assertEqual(self.hass.states.get(self.valve).attributes["temperature"], 20)
+        self.assertEqual(results, [None, None])
 
     async def test_firmware_repository_failure_and_recovery(self):
         hass = self.hass

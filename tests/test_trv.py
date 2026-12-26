@@ -628,7 +628,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         request = asyncio.create_task(self.c.async_set_target_verified(22, 0))
         await failed.wait()
         unload()
-        self.assertFalse(await request)
+        self.assertIs(await request, False)
         self.client.async_rpc_call.assert_not_awaited()
 
     async def test_deadline_during_gatt_discovery_cleanup(self):
@@ -726,6 +726,39 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.c._async_handle_bluetooth_event(info, None)
         self.assertTrue(await asyncio.wait_for(request, 0.5))
 
+    async def test_temperature_during_auth_pause_explains_immediate_failure(self):
+        climate = ShellyBluTrvClimate(self.c)
+        climate.async_write_ha_state = Mock()
+        self.client.connect.side_effect = ble.BleakError("Insufficient encryption")
+        for requested in (20, 20.5):
+            with self.assertRaisesRegex(
+                HomeAssistantError, r"Bluetooth authentication.*[0-9]+ min"
+            ):
+                await climate.async_set_temperature(temperature=requested)
+        self.client.connect.assert_awaited_once()
+        climate.async_write_ha_state.assert_not_called()
+
+    async def test_only_latest_failed_temperature_step_raises(self):
+        climate = ShellyBluTrvClimate(self.c)
+        climate.async_write_ha_state = Mock()
+        self.c.state.status.target_C = 19
+        rpc = self.client.async_rpc_call = AsyncMock(
+            side_effect=ble.RpcRejectedError("rejected")
+        )
+        earlier, duplicate, latest = await asyncio.gather(
+            climate.async_set_temperature(temperature=19.5),
+            climate.async_set_temperature(temperature=19.5),
+            climate.async_set_temperature(temperature=20),
+            return_exceptions=True,
+        )
+        rpc.assert_awaited_once_with("TRV.SetTarget", {"id": 0, "target_C": 20})
+        self.assertIsInstance(latest, HomeAssistantError)
+        self.assertIn("20", str(latest))
+        self.assertIsNone(earlier)
+        self.assertIsNone(duplicate)
+        self.assertEqual(self.c.state.status.target_C, 19)
+        climate.async_write_ha_state.assert_not_called()
+
     async def test_new_target_supersedes_connecting_write_even_if_cached(self):
         self.c._record_confirmed_target(20)
         started, resume = asyncio.Event(), asyncio.Event()
@@ -742,14 +775,15 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         latest = asyncio.create_task(self.c.async_set_target_verified(20, 0))
         await asyncio.sleep(0)
         resume.set()
-        self.assertFalse(await older)
+        self.assertIsNone(await older)
         self.assertTrue(await latest)
         self.client.async_rpc_call.assert_not_awaited()
 
     async def test_target_deadline_includes_connect(self):
         with patch.object(co, "TARGET_TIMEOUT", 0.03):
             self.client.connect.side_effect = asyncio.Event().wait
-            self.assertFalse(await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5))
+            result = await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5)
+            self.assertIs(result, False)
         self.client.disconnect.assert_awaited_once()
         self.assertFalse(co._fallback_semaphore.locked())
 
@@ -801,7 +835,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         latest = asyncio.create_task(self.c.async_set_target_verified(20, 0))
         await asyncio.sleep(0)
         resume.set()
-        self.assertFalse(await older)
+        self.assertIsNone(await older)
         self.assertTrue(await latest)
         self.client.async_rpc_call.assert_awaited_with("TRV.SetTarget", {"id": 0, "target_C": 20})
 

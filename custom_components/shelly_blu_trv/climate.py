@@ -126,6 +126,9 @@ class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):
 
         verified = await self.coordinator.async_set_target_verified(temperature)
 
+        if verified is None:
+            # A later click owns the final state and any verification error.
+            return
         if not verified:
             raise HomeAssistantError(f"Could not verify target temperature {temperature} °C")
 

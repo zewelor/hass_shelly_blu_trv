@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import math
 import time
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
@@ -398,29 +399,48 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self,
         target_c: float,
         verify_delay: float = 2.0,
-    ) -> bool:
+    ) -> bool | None:
         """Set and verify the target temperature (cancellation-safe).
 
         An identical request already in flight is joined instead of opening
-        a second connection to the TRV.
+        a second connection to the TRV. Return None for a step replaced by
+        a newer temperature, False for a failed verification of the final step.
         """
         inflight = self._set_target_inflight
-        if inflight is not None and not inflight[1].done() and abs(inflight[0] - target_c) < 0.1:
+        if (
+            inflight is not None
+            and not inflight[1].done()
+            and abs(inflight[0] - target_c) < 0.1
+        ):
             _LOGGER.debug(
                 "Set target %.1f°C for %s already in progress, waiting for it",
                 target_c,
                 self.device_name,
             )
-            return await asyncio.shield(inflight[1])
-        # Wake the previous retry immediately. Its event also identifies stale
-        # work after waiting for a lock, connecting or reading back a write.
-        self._target_request.wake.set()
-        self._target_request = _TargetRequest()
-        task = _start_task(
-            self._async_set_target_verified_impl(target_c, verify_delay, self._target_request)
-        )
-        self._set_target_inflight = (target_c, task)
-        return await asyncio.shield(task)
+        else:
+            self._target_request.wake.set()
+            self._target_request = _TargetRequest()
+            task = _start_task(
+                self._async_set_target_verified_impl(
+                    target_c, verify_delay, self._target_request
+                )
+            )
+            inflight = (target_c, task)
+            self._set_target_inflight = inflight
+
+        verified = await asyncio.shield(inflight[1])
+        # A timeout or unload invalidates _target_request too. Only a new
+        # temperature request replaces the in-flight transaction.
+        if self._set_target_inflight is not inflight:
+            return None
+        if not verified and self._auth_failed_at:
+            remaining = self._auth_failed_at + self._auth_retry_interval - time.time()
+            if remaining > 0:
+                raise HomeAssistantError(
+                    f"Bluetooth authentication failed for {self.device_name}. "
+                    f"Try again in {math.ceil(remaining / 60)} min."
+                )
+        return verified
 
     async def async_rpc_command(
         self,
