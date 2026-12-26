@@ -33,8 +33,18 @@ should be at `custom_components/shelly_blu_trv/manifest.json`. Restart Home Assi
 Keep only one copy of this integration. Back up any existing installation before replacing it.
 
 The beta uses RX_CTL notifications with a polling fallback. It shares one connection for
-status and scheduled configuration and device information reads. Temperature writes
-still use a separate connection for verification.
+status and scheduled configuration and device information reads.
+
+When you set a target temperature, the integration waits two seconds for the
+valve to apply it, then checks the target on the same connection. If the reply
+is lost, it reads the target after reconnecting before deciding whether to resend.
+Identical requests share an operation. A new target replaces any pending writes.
+
+On a weak link, the integration makes up to four attempts within 60 seconds,
+including time spent waiting for the proxy and connecting. Between attempts it
+releases the proxy and waits for a new Bluetooth advertisement or ten seconds,
+whichever comes first. If a boost or calibration command loses its reply, the
+integration reports failure and leaves it to you to check whether it ran.
 
 ### HACS
 
@@ -178,16 +188,22 @@ RPC Commands (active, on-demand + 5min poll)
 
 ## Troubleshooting
 
-### "Unknown error (19)" — stale BLE bond
+### Slow BLE connections on Ethernet proxies
 
-> [!NOTE]
-> Auth errors/failures likely are a impact of an issue in the ESP-IDF framework that is not yet backported to any release (as of May 2026)
-> [See this Issue comment](#issuecomment-4346999477)
+On an ESP32 Ethernet proxy using Bluedroid, try this ESPHome build flag and reflash the proxy.
+It extended the connection scan window from 30/60 to 60/60 ms in our test.
 
-If you see `BluetoothGATTErrorResponse: Unknown error (19)` in the logs, the BLE bond between the ESP32 proxy and the TRV has gone stale. Fix by re-pairing:
+```yaml
+esphome:
+  build_flags:
+    - "-DBTM_BLE_SCAN_FAST_WIN=BTM_BLE_SCAN_FAST_INT"
+```
 
-1. Turn the TRV knob **4 times clockwise/ccw** within 10 seconds to enter the menu and then turn the knob to enter BLE pairing mode
-2. Wait for the next connection attempt (or restart the integration)
+### Bluetooth authentication failed
+
+If control still fails after the retry delay, put the affected TRV in [BLE pairing mode](#pairing).
+While `bLE` flashes, reload just its entry in Home Assistant and press **Refresh status**.
+A disconnect (error 19) alone does not mean you need to reset the TRV or proxy.
 
 ### TRV supports max 4 bonded peers
 

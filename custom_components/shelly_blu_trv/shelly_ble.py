@@ -376,15 +376,7 @@ class ShellyBluTrvBleClient:
                 self._address,
                 self._proxy_source(),
             )
-            try:
-                await asyncio.wait_for(self._client.disconnect(), timeout=10.0)
-            except (asyncio.TimeoutError, Exception):
-                _LOGGER.debug(
-                    "Error closing stale connection to %s", self._address, exc_info=True
-                )
-            self._connected = False
-            self._client = None
-            self._connected_source = None
+            await self.disconnect()
 
         _LOGGER.debug("Connecting to %s via %s", self._address, self._proxy_source())
 
@@ -482,14 +474,24 @@ class ShellyBluTrvBleClient:
         """Close BLE connection."""
         if self._client and self._connected:
             _LOGGER.debug("Disconnecting from %s via %s", self._address, self._proxy_source())
+            # Keep the caller's device and proxy locks until the backend closes,
+            # even if a command deadline expires during GATT discovery cleanup.
+            closing = asyncio.create_task(self._close_connection(self._client))
             try:
-                await asyncio.wait_for(self._client.disconnect(), timeout=10.0)
-            except (asyncio.TimeoutError, Exception):
-                _LOGGER.debug("Error during disconnect from %s", self._address, exc_info=True)
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                await closing
+                raise
             finally:
                 self._connected = False
                 self._client = None
                 self._connected_source = None
+
+    async def _close_connection(self, client: BleakClient) -> None:
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=10.0)
+        except Exception:
+            _LOGGER.debug("Error during disconnect from %s", self._address, exc_info=True)
 
     async def _subscribe_rx(self, ready: asyncio.Event) -> None:
         """Subscribe once per connection. Bleak removes callbacks on disconnect."""

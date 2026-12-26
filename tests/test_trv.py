@@ -1,14 +1,20 @@
 """Regression tests for BLE transactions and the Home Assistant climate entity."""
 
 import asyncio
+import errno
 import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from bleak_retry_connector import BleakConnectionError, BleakOutOfConnectionSlotsError
+from homeassistant.components import persistent_notification as pn
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.shelly_blu_trv import coordinator as co
 from custom_components.shelly_blu_trv import shelly_ble as ble
 from custom_components.shelly_blu_trv.climate import ShellyBluTrvClimate
+from custom_components.shelly_blu_trv.const import DOMAIN
 from custom_components.shelly_blu_trv.coordinator import COMMAND_FAILED
 
 
@@ -168,8 +174,6 @@ class ClimateTests(unittest.IsolatedAsyncioTestCase):
 
 class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        from custom_components.shelly_blu_trv import coordinator as co
-
         self.enterContext(
             patch(
                 "homeassistant.components.bluetooth.update_coordinator.async_address_present",
@@ -179,7 +183,10 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(co, "_fallback_semaphore", asyncio.Semaphore(1)))
         self.enterContext(patch.object(co, "RETRY_DELAY", 0))
         self.enterContext(patch.object(co, "MAX_RETRIES", 2))
-        self.c = co.ShellyBluTrvCoordinator(Mock(), Mock(), "test", "test")
+        self.c = co.ShellyBluTrvCoordinator(
+            Mock(data={}), Mock(), "test", "test", config_entry_id="entry"
+        )
+        self.c.hass.data[DOMAIN] = {"entry": self.c}
         self.c._refresh_ble_device = Mock()
         self.c._resolve_proxy_source = Mock(return_value=None)
         self.c.async_update_listeners = Mock()
@@ -223,9 +230,111 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.connect.assert_awaited_once()
         self.c._notify_bond_failure.assert_called_once()
 
-    async def test_advertisement_during_metadata_survives(self):
-        from custom_components.shelly_blu_trv import coordinator as co
+    async def test_dropped_link_retries_the_read_without_an_auth_notice(self):
+        for error in (
+            OSError(errno.ENODEV, "No such device"),
+            BleakConnectionError("ESP_GATT_CONN_TERMINATE_PEER_USER"),
+            ble.BleakError(
+                "Peripheral test changed connection status while waiting for "
+                "BluetoothGATTErrorResponse: Unknown error (19)"
+            ),
+            ble.BleakError("Bluetooth GATT Error handle=88 error=259 description=Unknown error"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(self.c, "_auth_failed_at", 0),
+                patch.object(co, "pn_create") as create,
+            ):
+                self.client.async_rpc_call = AsyncMock(side_effect=[error, {"pos": 0}])
+                result = await self.c.async_rpc_command("TRV.GetStatus", {"id": 0})
+                self.assertEqual(result, {"pos": 0})
+                self.assertEqual(self.client.async_rpc_call.await_count, 2)
+                create.assert_not_called()
 
+    async def test_lost_reply_does_not_replay_settings_or_flags(self):
+        for method in ("Trv.SetConfig", "TRV.SetFlag", "TRV.ClearFlag"):
+            with self.subTest(method=method):
+                self.client.async_rpc_call = AsyncMock(
+                    side_effect=[ble.BleakError("ESP_GATT_CONN_TERMINATE_PEER_USER"), None]
+                )
+                self.assertIs(await self.c.async_rpc_command(method), COMMAND_FAILED)
+                self.client.async_rpc_call.assert_awaited_once()
+
+    async def test_gatt_security_errors_pause_commands(self):
+        for code, reason in (
+            (5, "Insufficient authentication"),
+            (8, "Insufficient authorization"),
+            (12, "Insufficient key size"),
+            (137, "Auth fail"),
+            (142, "Not encrypted"),
+        ):
+            error = ble.BleakError(
+                f"Bluetooth GATT Error handle=88 error={code} description={reason}"
+            )
+            with self.subTest(code=code), patch.object(self.c, "_auth_failed_at", 0):
+                self.client.async_get_status = AsyncMock(side_effect=error)
+                await self.c.async_poll_status()
+                await self.c.async_poll_status()
+                self.client.async_get_status.assert_awaited_once()
+
+    async def test_auth_notice_uses_actual_pause_and_avoids_guessing_the_cause(self):
+        error = ble.BleakError("error=15 description=Insufficient encryption")
+        self.client._link_secured_before = True
+        self.client.async_get_status = AsyncMock(side_effect=error)
+        with patch.object(co, "pn_create") as create:
+            await self.c._async_update(None)
+        message = create.call_args.args[1]
+        self.assertIn("5 min", message)
+        self.assertNotIn("259", message)
+        self.assertNotIn("factory", message.lower())
+        self.assertNotIn("required", create.call_args.kwargs["title"].lower())
+
+    def watch_notifications(self):
+        changes = []
+
+        @callback
+        def capture(change, notifications):
+            changes.append((change, notifications))
+
+        self.addCleanup(pn.async_register_callback(self.c.hass, capture))
+        return changes
+
+    async def test_auth_notice_clears_on_status_then_can_recur(self):
+        changes = self.watch_notifications()
+        denied = ble.BleakError("Insufficient encryption")
+        self.client.async_get_status = AsyncMock(
+            side_effect=[denied, ble.ShellyBluTrvStatus(pos=0), denied]
+        )
+        self.client.async_get_config = AsyncMock(return_value={})
+        self.client.async_get_device_info = AsyncMock(return_value={})
+        await self.c._async_update(None)
+        self.assertEqual(changes[0][0], pn.UpdateType.ADDED)
+        notice_id, notice = next(iter(changes[0][1].items()))
+        self.assertIn("30 min", notice["message"])
+        self.c._auth_failed_at -= co.AUTH_RETRY_INTERVAL
+        await self.c._async_update(None)
+        self.assertEqual(self.c.state.status.pos, 0)
+        self.assertEqual(changes[-1], (pn.UpdateType.REMOVED, {notice_id: notice}))
+        await self.c._async_update(None)
+        self.assertEqual(changes[-1][0], pn.UpdateType.ADDED)
+        self.assertIn(notice_id, changes[-1][1])
+
+    async def test_old_coordinator_cannot_change_reloaded_entry_notice(self):
+        changes = self.watch_notifications()
+        denied = ble.BleakError("Insufficient encryption")
+        old = self.c
+        current = co.ShellyBluTrvCoordinator(
+            old.hass, Mock(), "test", "test", config_entry_id="entry"
+        )
+        old.hass.data[DOMAIN]["entry"] = current
+        current._retry_transport_error(denied)
+        old._apply_status(ble.ShellyBluTrvStatus(pos=0))
+        old._retry_transport_error(denied)
+        self.assertEqual([event for event, _ in changes], [pn.UpdateType.ADDED])
+        current._apply_status(ble.ShellyBluTrvStatus(pos=0))
+        self.assertEqual(changes[-1][0], pn.UpdateType.REMOVED)
+
+    async def test_advertisement_during_metadata_survives(self):
         async def config():
             info = Mock(
                 device=None,
@@ -299,6 +408,245 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         result = await self.c.async_rpc_command("TRV.SetBoost", {"id": 0})
         self.assertIs(result, COMMAND_FAILED)
         self.client.connect.assert_awaited_once()
+
+    async def test_unload_stops_pending_target(self):
+        with patch.object(co.ActiveBluetoothDataUpdateCoordinator, "async_start"), patch.object(
+            co, "async_track_time_interval"
+        ):
+            unload = self.c.async_start()
+        failed = asyncio.Event()
+
+        async def connect():
+            if not failed.is_set():
+                failed.set()
+                raise TimeoutError
+
+        self.client.connect.side_effect = connect
+        self.client.async_rpc_call = AsyncMock()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=22))
+        request = asyncio.create_task(self.c.async_set_target_verified(22, 0))
+        await failed.wait()
+        unload()
+        self.assertFalse(await request)
+        self.client.async_rpc_call.assert_not_awaited()
+
+    async def test_deadline_during_gatt_discovery_cleanup(self):
+        del self.client.connect, self.client.disconnect
+        self.client._ble_device = ble.BLEDevice("test", "valve", {})
+        backend = Mock(mtu_size=247)
+        backend.services.get_characteristic.return_value = None
+        backend.clear_cache = AsyncMock()
+        release = asyncio.Event()
+        backend.disconnect = AsyncMock(side_effect=release.wait)
+        with (
+            patch.object(ble, "establish_connection", AsyncMock(return_value=backend)),
+            patch.object(co, "TARGET_TIMEOUT", 0.05),
+        ):
+            try:
+                self.assertFalse(await self.c.async_set_target_verified(22, 0))
+                backend.disconnect.assert_awaited_once()
+                await asyncio.sleep(0.01)
+                self.assertTrue(co._fallback_semaphore.locked())
+                self.assertTrue(self.c._device_lock.locked())
+            finally:
+                release.set()
+                async with asyncio.timeout(0.5):
+                    async with self.c._device_lock:
+                        self.assertFalse(co._fallback_semaphore.locked())
+
+    async def test_confirmed_target_deadline_during_disconnect(self):
+        self.client.async_rpc_call = AsyncMock()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=22))
+        release = asyncio.Event()
+        self.client.disconnect.side_effect = release.wait
+        try:
+            with patch.object(co, "TARGET_TIMEOUT", 0.05):
+                result = await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5)
+            self.client.disconnect.assert_awaited_once()
+            self.assertTrue(co._fallback_semaphore.locked())
+            self.assertTrue(self.c._device_lock.locked())
+            self.assertTrue(result)
+        finally:
+            release.set()
+            await asyncio.sleep(0)
+        self.assertFalse(co._fallback_semaphore.locked())
+
+    async def test_verify_after_delay_on_same_connection(self):
+        self.client.async_rpc_call = AsyncMock()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=22))
+        with patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            self.assertTrue(await self.c.async_set_target_verified(22))
+        sleep.assert_awaited_once_with(2.0)
+        self.client.connect.assert_awaited_once()
+        self.client.disconnect.assert_awaited_once()
+        self.assertEqual(self.c.state.status.target_C, 22)
+
+    async def test_lost_ack_and_failed_read_do_not_duplicate_write(self):
+        self.client.async_rpc_call = AsyncMock(side_effect=ble.BleakError("Disconnected"))
+        self.client.async_get_status = AsyncMock(
+            side_effect=[TimeoutError(), ble.ShellyBluTrvStatus(target_C=22)]
+        )
+        self.assertTrue(await self.c.async_set_target_verified(22, 0))
+        self.client.async_rpc_call.assert_awaited_once()
+        self.assertEqual(self.client.connect.await_count, 3)
+
+    async def test_lost_ack_resends_only_after_confirmed_mismatch(self):
+        self.client.async_rpc_call = AsyncMock(side_effect=[TimeoutError(), None])
+        self.client.async_get_status = AsyncMock(
+            side_effect=[ble.ShellyBluTrvStatus(target_C=t) for t in (20, 22)]
+        )
+        self.assertTrue(await self.c.async_set_target_verified(22, 0))
+        self.assertEqual(self.client.async_rpc_call.await_count, 2)
+        self.assertEqual(self.client.connect.await_count, 2)
+
+    async def test_fresh_advertisement_wakes_retry_without_holding_proxy(self):
+        self.enterContext(patch.object(co, "RETRY_DELAY", 10))
+        self.enterContext(
+            patch.object(co.ActiveBluetoothDataUpdateCoordinator, "_async_handle_bluetooth_event")
+        )
+        info = Mock(device=None, rssi=-75, manufacturer_data={}, service_data={})
+        self.c._async_handle_bluetooth_event(info, None)
+        failed = asyncio.Event()
+
+        async def connect():
+            if not failed.is_set():
+                failed.set()
+                raise BleakOutOfConnectionSlotsError("no connection slot")
+
+        self.client.connect.side_effect = connect
+        self.client.async_rpc_call = AsyncMock()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=22))
+        request = asyncio.create_task(self.c.async_set_target_verified(22, 0))
+        await failed.wait()
+        await asyncio.sleep(0)
+        self.assertFalse(co._fallback_semaphore.locked())
+        self.assertFalse(self.c._device_lock.locked())
+        self.client.connect.assert_awaited_once()
+        self.c._async_handle_bluetooth_event(info, None)
+        self.assertTrue(await asyncio.wait_for(request, 0.5))
+
+    async def test_new_target_supersedes_connecting_write_even_if_cached(self):
+        self.c._record_confirmed_target(20)
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def connect():
+            started.set()
+            await resume.wait()
+
+        self.client.connect.side_effect = connect
+        self.client.async_rpc_call = AsyncMock()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=22))
+        older = asyncio.create_task(self.c.async_set_target_verified(22, 0))
+        await started.wait()
+        latest = asyncio.create_task(self.c.async_set_target_verified(20, 0))
+        await asyncio.sleep(0)
+        resume.set()
+        self.assertFalse(await older)
+        self.assertTrue(await latest)
+        self.client.async_rpc_call.assert_not_awaited()
+
+    async def test_target_deadline_includes_connect(self):
+        with patch.object(co, "TARGET_TIMEOUT", 0.03):
+            self.client.connect.side_effect = asyncio.Event().wait
+            self.assertFalse(await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5))
+        self.client.disconnect.assert_awaited_once()
+        self.assertFalse(co._fallback_semaphore.locked())
+
+    async def test_connect_returning_after_timeout_cannot_write(self):
+        async def late_connect():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+        self.client.connect.side_effect = late_connect
+        self.client.async_rpc_call = AsyncMock()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=22))
+        with patch.object(co, "TARGET_TIMEOUT", 0.03):
+            self.assertFalse(await self.c.async_set_target_verified(22, 0))
+        await asyncio.sleep(0)
+        self.client.async_rpc_call.assert_not_awaited()
+        self.client.disconnect.assert_awaited_once()
+
+    async def test_deadline_does_not_wait_for_slow_disconnect_or_free_proxy_early(self):
+        release = asyncio.Event()
+        self.client.connect.side_effect = asyncio.Event().wait
+        self.client.disconnect.side_effect = release.wait
+        try:
+            with patch.object(co, "TARGET_TIMEOUT", 0.03):
+                self.assertFalse(
+                    await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5)
+                )
+            self.assertTrue(co._fallback_semaphore.locked())
+        finally:
+            release.set()
+            await asyncio.sleep(0)
+        self.assertFalse(co._fallback_semaphore.locked())
+
+    async def test_old_report_during_lost_write_cannot_suppress_new_target(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def write(method, params):
+            if params["target_C"] == 22:
+                started.set()
+                await resume.wait()
+                raise TimeoutError
+
+        self.client.async_rpc_call = AsyncMock(side_effect=write)
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(target_C=20))
+        older = asyncio.create_task(self.c.async_set_target_verified(22, 0))
+        await started.wait()
+        self.c._record_confirmed_target(20)
+        latest = asyncio.create_task(self.c.async_set_target_verified(20, 0))
+        await asyncio.sleep(0)
+        resume.set()
+        self.assertFalse(await older)
+        self.assertTrue(await latest)
+        self.client.async_rpc_call.assert_awaited_with("TRV.SetTarget", {"id": 0, "target_C": 20})
+
+    async def test_permanent_poll_and_metadata_errors_do_not_reconnect(self):
+        self.client.async_get_status = AsyncMock(side_effect=ValueError("invalid"))
+        await self.c._async_update(None)
+        self.client.connect.assert_awaited_once()
+        self.client.async_get_status = AsyncMock(return_value=ble.ShellyBluTrvStatus(pos=17))
+        self.client.async_get_config = AsyncMock(side_effect=ValueError("invalid"))
+        self.c.async_rpc_command = AsyncMock()
+        await self.c._async_update(None)
+        self.c.async_rpc_command.assert_not_awaited()
+
+    async def test_retry_safe_command_only_retries_transient_transport_errors(self):
+        self.client.async_rpc_call = AsyncMock(
+            side_effect=[OSError(errno.EHOSTUNREACH, "host unreachable"), None]
+        )
+        self.assertIsNone(await self.c.async_rpc_command("TRV.SetExternalTemperature"))
+        self.assertEqual(self.client.async_rpc_call.await_count, 2)
+        self.client.async_rpc_call = AsyncMock(side_effect=PermissionError())
+        self.assertIs(await self.c.async_rpc_command("Trv.GetConfig"), COMMAND_FAILED)
+        self.client.async_rpc_call.assert_awaited_once()
+
+    async def test_permanent_errors_stop_immediately(self):
+        for error in (
+            ValueError("invalid"),
+            ble.BleakError("Not supported"),
+            ble.RpcRejectedError("unauthorized"),
+            PermissionError(),
+        ):
+            with self.subTest(error=error):
+                self.client.connect.reset_mock()
+                self.client.async_rpc_call = AsyncMock(side_effect=error)
+                self.assertFalse(await self.c.async_set_target_verified(22, 0))
+                self.client.connect.assert_awaited_once()
+                self.assertEqual(self.c._auth_failed_at, 0)
+
+    async def test_boost_retries_connect_but_never_replays_uncertain_write(self):
+        self.client.connect.side_effect = [BleakConnectionError("timeout"), None]
+        self.client.async_rpc_call = AsyncMock(side_effect=TimeoutError)
+        self.assertIs(await self.c.async_rpc_command("TRV.SetBoost"), COMMAND_FAILED)
+        self.assertEqual(self.client.connect.await_count, 2)
+        self.client.connect.side_effect = None
+        self.client.async_rpc_call.reset_mock()
+        self.assertIs(await self.c.async_rpc_command("TRV.SetBoost"), COMMAND_FAILED)
+        self.client.async_rpc_call.assert_awaited_once()
 
     async def test_uncertain_write_invalidates_previous_confirmation(self):
         self.c._record_confirmed_target(20)

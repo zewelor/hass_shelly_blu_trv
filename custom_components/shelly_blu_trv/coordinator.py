@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import time
 from collections.abc import Awaitable
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 import voluptuous as vol
 from bleak.backends.device import BLEDevice
-from bleak.exc import BleakError
+from bleak.exc import BleakDeviceNotFoundError, BleakError
+from bleak_retry_connector import (
+    BleakAbortedError,
+    BleakConnectionError,
+    BleakNotFoundError,
+    BleakOutOfConnectionSlotsError,
+)
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
@@ -21,6 +29,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.components.persistent_notification import async_create as pn_create
+from homeassistant.components.persistent_notification import async_dismiss as pn_dismiss
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
@@ -28,7 +37,7 @@ from homeassistant.helpers.device_registry import async_get as dr_async_get
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import schedule
-from .const import POLL_INTERVAL
+from .const import DOMAIN, POLL_INTERVAL
 from .shelly_ble import (
     RpcRejectedError,
     ShellyBluTrvBleClient,
@@ -45,6 +54,8 @@ EXT_TEMP_KEEPALIVE = 600      # Force resend after this many seconds even if val
 TARGET_CONFIRM_MAX_AGE = 900  # Skip SetTarget if the TRV reported this target within 15 min
 _LOGGER = logging.getLogger(__name__)
 
+TARGET_TIMEOUT = 60.0
+TARGET_ATTEMPTS = 4
 MAX_RETRIES = 2
 RETRY_DELAY = 10  # seconds between retries
 DEVICE_STARTUP_TIMEOUT = 300
@@ -55,11 +66,7 @@ DEVICE_STARTUP_TIMEOUT = 300
 # fail after CMD_LOCK_TIMEOUT to avoid hanging the HA UI indefinitely.
 CMD_LOCK_TIMEOUT = 120.0   # seconds: fail user command if BLE is busy
 
-# How long to back off after an auth failure (error 19) before retrying.
-# Short enough that re-pairing works without a restart: user puts TRV in
-# pairing mode, then saves integration options (which resets the timer) and
-# the next advertisement triggers a fresh connection attempt.
-# set_preferred_proxy() also resets the timer for the same reason.
+# Pause after a security failure. A peer disconnect alone is not evidence of one.
 AUTH_RETRY_INTERVAL = 1800  # 30 minutes
 
 # Shorter backoff for a TRV whose link was secured successfully earlier in this
@@ -143,42 +150,91 @@ COMMAND_FAILED = object()
 
 
 def _is_auth_error(err: Exception) -> bool:
-    """Return True when *err* is a BLE authentication / bonding failure.
-
-    Covers two distinct failure modes:
-
-    1. Error 19 (HCI 0x13 "Remote User Terminated Connection"): proxy has no
-       bonding keys for the TRV, so the TRV drops the connection during GATT
-       discovery or after a write.
-
-    2. GATT error 259 (0x103, ATT "Write Not Permitted"): the proxy has stale/
-       mismatched bonding keys — it connects successfully but the link is never
-       encrypted, so the TRV rejects writes to secured characteristics.
-
-    Both require re-pairing to fix.  Backing off stops the repeated connection
-    attempts that wear the proxy's NVS bond entry and accelerate corruption.
-
-    Surfaces by BT backend:
-    - Linux/BlueZ:    OSError errno 19, or message contains "error 19" /
-                      "[errno 19]" / "authentication" / "unauthoriz"
-    - ESPHome proxy:  "ESP_GATT_CONN_TERMINATE_PEER_USER",
-                      "Unknown error (19)", "error=259", or "Insufficient
-                      encryption" (error=15, raised when pair() could not
-                      secure the link - see ShellyBluTrvBleClient)
-    """
-    if isinstance(err, OSError) and err.errno == 19:
-        return True
+    """Only explicit security failures warrant an authentication pause."""
     msg = str(err).lower()
+    # aioesphomeapi also formats disconnect reasons using its GATT error table.
+    # Only an actual GATT response has an ATT status.
+    if "changed connection status" in msg:
+        return False
+    if msg.startswith("bluetooth gatt error "):
+        return msg.endswith(
+            (
+                "insufficient authentication",
+                "insufficient authorization",
+                "insufficient key size",
+                "insufficient encryption",
+                "auth fail",
+                "not encrypted",
+            )
+        )
     return (
-        "error 19" in msg
-        or "[errno 19]" in msg
-        or "unknown error (19)" in msg
-        or "terminate_peer_user" in msg
-        or "authentication" in msg
+        "authentication" in msg
         or "unauthoriz" in msg
-        or "error=259" in msg
         or "insufficient encryption" in msg
     )
+
+
+def _is_transient(err: Exception) -> bool:
+    """Recognize transport failures without retrying arbitrary GATT errors."""
+    if isinstance(err, ConnectionError):
+        # The client also uses ConnectionError for malformed protocol replies.
+        return not str(err).startswith(
+            ("Invalid RPC response", "Missing RPC result", "TRV.GetStatus returned")
+        )
+    if isinstance(
+        err,
+        (
+            TimeoutError,
+            BleakConnectionError,
+            BleakAbortedError,
+            BleakNotFoundError,
+            BleakDeviceNotFoundError,
+            BleakOutOfConnectionSlotsError,
+        ),
+    ):
+        return True
+    if isinstance(err, OSError):
+        return err.errno in {
+            errno.EBUSY,
+            errno.EAGAIN,
+            errno.ENODEV,
+            errno.ENETDOWN,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.ENOTCONN,
+        }
+    if isinstance(err, BleakError):
+        message = str(err).lower()
+        # Bluedroid can return ESP_ERR_INVALID_STATE if the link is already gone.
+        if "error=259" in message.split():
+            return True
+        return any(
+            marker in message
+            for marker in (
+                "disconnected",
+                "not connected",
+                "changed connection status",
+                "connection slot",
+                "no recent advertisement",
+                "timed out",
+                "esp_gatt_error",
+                "esp_gatt_conn_timeout",
+                "esp_gatt_conn_fail_establish",
+                "esp_gatt_conn_terminate_local_host",
+                "esp_gatt_conn_terminate_peer_user",
+                "unknown error (19)",
+                "esp_gatt_conn_conn_cancel",
+            )
+        )
+    return False
+
+
+@dataclass
+class _TargetRequest:
+    """State shared by a single target transaction and its deadline handler."""
+
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    verified: bool = False
 
 
 class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
@@ -232,11 +288,13 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self._confirmed_target_at: float = 0
         self._auth_failed_at: float = 0  # epoch time of last auth failure; 0 = never
         self._auth_retry_interval: int = AUTH_RETRY_INTERVAL  # set per failure
-        self._bond_failure_notified: bool = False  # True after HA notification sent
+        self._bond_notification_id = f"shelly_blu_trv_bond_{self.base_unique_id}"
+        self._bond_failure_notified = False
         self._probe_in_progress: bool = True  # True until startup probe completes,
         # blocking polls from firing before the probe has had a chance to run.
         # Set back to False in async_startup_probe() finally block.
         self._poll_timer_unsub: callback | None = None  # cancels the fallback timer
+        self._target_request = _TargetRequest()
         # (target, task) of the SetTarget currently in flight, for coalescing
         self._set_target_inflight: tuple[float, asyncio.Task[bool]] | None = None
 
@@ -273,6 +331,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         @callback
         def _cancel_all() -> None:
+            # No delayed SetTarget from the old entry may run after a reload.
+            self._target_request.wake.set()
+            self._target_request = _TargetRequest()
             if self._poll_timer_unsub:
                 self._poll_timer_unsub()
                 self._poll_timer_unsub = None
@@ -337,7 +398,13 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 self.device_name,
             )
             return await asyncio.shield(inflight[1])
-        task = _start_task(self._async_set_target_verified_impl(target_c, verify_delay))
+        # Wake the previous retry immediately. Its event also identifies stale
+        # work after waiting for a lock, connecting or reading back a write.
+        self._target_request.wake.set()
+        self._target_request = _TargetRequest()
+        task = _start_task(
+            self._async_set_target_verified_impl(target_c, verify_delay, self._target_request)
+        )
         self._set_target_inflight = (target_c, task)
         return await asyncio.shield(task)
 
@@ -391,6 +458,10 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         old.override_started_at = status.override_started_at
         old.override_duration = status.override_duration
 
+        # A previous coordinator may have raised the notice before an entry reload.
+        if self._is_current_entry():
+            pn_dismiss(self.hass, self._bond_notification_id)
+            self._bond_failure_notified = False
         self.state.last_rpc_poll = time.time()
         _LOGGER.debug(
             "Poll result for %s: target=%.1f, current=%.1f, pos=%s",
@@ -443,10 +514,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             return config, await read(self._client.async_get_device_info())
         except Exception as err:
             _LOGGER.debug("Supplementary read failed for %s: %s", self.device_name, err)
-            if self._is_bond_failure(err):
-                self._auth_failed_at = time.time()
-                self._notify_bond_failure()
-            return config, None
+            if self._retry_transport_error(err):
+                return config, None
+            return config or {}, {}
 
     async def _async_update_impl(
         self,
@@ -536,16 +606,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             self.device_name,
                             err,
                         )
-                        if self._is_bond_failure(err):
-                            self._auth_failed_at = time.time()
-                            _LOGGER.warning(
-                                "Bond/auth failure polling %s — "
-                                "backing off for %d min to protect bond table. "
-                                "Save integration options to retry sooner (e.g. after re-pairing).",
-                                self.device_name,
-                                self._auth_retry_interval // 60,
-                            )
-                            self._notify_bond_failure()
+                        if not self._retry_transport_error(err):
                             return
 
             if attempt < MAX_RETRIES:
@@ -639,6 +700,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             if not self._preferred_proxy or device_source == self._preferred_proxy:
                 self.ble_device = device
                 self._client.set_ble_device(device, rssi=service_info.rssi)
+                self._target_request.wake.set()
 
         # Parse BTHome advertisement data
         bthome = parse_bthome_advertisement(
@@ -690,41 +752,29 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             proxy_source or "auto",
         )
 
-    def _notify_bond_failure(self) -> None:
-        """Fire a HA persistent notification when a bond mismatch is detected.
+    def _is_current_entry(self) -> bool:
+        """A shielded BLE operation can finish after the entry was reloaded."""
+        return self.hass.data.get(DOMAIN, {}).get(self.config_entry_id) is self
 
-        Only fires once per bond-failure event; reset by set_preferred_proxy()
-        (called when the user saves integration options to trigger re-pairing).
-        """
-        if self._bond_failure_notified:
+    def _notify_bond_failure(self) -> None:
+        """Notify once until the TRV returns a valid status."""
+        if self._bond_failure_notified or not self._is_current_entry():
             return
-        self._bond_failure_notified = True
-        notification_id = f"shelly_blu_trv_bond_{self.base_unique_id}"
         pn_create(
             self.hass,
             (
-                f"**{self.device_name}** has a BLE bond mismatch — "
-                "connections succeed but GATT writes are rejected (error 259 / error 19). "
-                "The TRV and its BT proxy have inconsistent bonding keys.\n\n"
-                "**To fix:**\n"
-                "1. Factory-reset the BT proxy NVS (ESPHome `factory_reset` button)\n"
-                "2. Factory-reset the TRV (hold button >20 s)\n"
-                "3. Put TRV in pairing mode\n"
-                "4. Disable → Enable the integration entry in HA\n\n"
-                "Connections are paused for 30 min to protect the bond table. "
-                "Saving integration options resets the timer immediately."
+                f"**{self.device_name}** could not establish a secure Bluetooth connection. "
+                f"The integration waits {self._auth_retry_interval // 60} min before retrying.\n\n"
+                "If this persists, put this TRV in BLE pairing mode and reload its "
+                "Home Assistant entry while bLE is flashing. Then press **Refresh status**."
             ),
-            title=f"Shelly BLU TRV: re-pairing required ({self.device_name})",
-            notification_id=notification_id,
+            title=f"Shelly BLU TRV: Bluetooth authentication failed ({self.device_name})",
+            notification_id=self._bond_notification_id,
         )
-        _LOGGER.warning(
-            "Bond mismatch detected for %s — HA notification created (id: %s)",
-            self.device_name,
-            notification_id,
-        )
+        self._bond_failure_notified = True
 
-    def _is_bond_failure(self, err: Exception) -> bool:
-        """Return True if *err* should start the bond-protection backoff.
+    def _retry_transport_error(self, err: Exception) -> bool:
+        """Apply bond protection and retry only transient transport failures.
 
         Up to MAX_TRANSIENT_PAIR_FAILURES failed pair() calls in a row on a TRV
         whose link was already secured in this session are transient (the bond
@@ -733,8 +783,10 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         SHORT_AUTH_RETRY_INTERVAL; any other auth failure for the full
         AUTH_RETRY_INTERVAL.
         """
-        if not _is_auth_error(err):
+        if isinstance(err, RpcRejectedError):
             return False
+        if not _is_auth_error(err):
+            return _is_transient(err)
         # A TRV that encrypted successfully this session gets the short backoff.
         self._auth_retry_interval = (
             SHORT_AUTH_RETRY_INTERVAL
@@ -748,8 +800,16 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 self.device_name,
                 err,
             )
-            return False
-        return True
+            return True
+        _LOGGER.warning(
+            "BLE authentication failed for %s, backing off for %ds: %s",
+            self.device_name,
+            self._auth_retry_interval,
+            err,
+        )
+        self._auth_failed_at = time.time()
+        self._notify_bond_failure()
+        return False
 
     async def async_poll_status(self) -> None:
         """Manually trigger a full status poll and notify entities."""
@@ -819,10 +879,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                                 self.device_name,
                             )
                         except Exception as rpc_err:
-                            # Error 19 = TRV not in pairing mode, or bonded to
-                            # a different proxy.  Any other error = transient.
-                            # Either way the connection itself worked; log and
-                            # continue so the subsequent poll can try normally.
+                            # A failed startup RPC does not prove a lost bond.
+                            # Let the normal status poll try again.
                             _LOGGER.debug(
                                 "Startup probe RPC failed for %s: %s",
                                 self.device_name,
@@ -931,159 +989,105 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self._confirmed_target = target_c
         self._confirmed_target_at = time.time()
 
+    async def _read_target(self) -> float | None:
+        status = await self._client.async_get_status()
+        self._apply_status(status)
+        self.async_update_listeners()
+        return status.target_C
+
     async def _async_set_target_verified_impl(
-        self,
-        target_c: float,
-        verify_delay: float = 2.0,
+        self, target_c: float, verify_delay: float, request: _TargetRequest
     ) -> bool:
-        """Set target temperature and verify the TRV accepted it.
-
-        Uses two separate BLE connections per attempt: one to send
-        TRV.SetTarget and a second to read back TRV.GetStatus after
-        allowing the device time to apply the change.
-
-        Returns True if verified, False if all attempts failed.
-        """
-        if (
-            self._confirmed_target is not None
-            and abs(self._confirmed_target - target_c) < 0.1
-            and time.time() - self._confirmed_target_at < TARGET_CONFIRM_MAX_AGE
-        ):
-            _LOGGER.debug(
-                "Target %.1f°C already set on %s (reported %.0fs ago), skipping BLE",
-                target_c,
-                self.device_name,
-                time.time() - self._confirmed_target_at,
-            )
+        """Bound the entire transaction, including queueing and connecting."""
+        # On expiry, stop BLE work but let its finally block finish disconnecting
+        # under both locks without making the caller wait for proxy teardown.
+        worker = _start_task(self._set_target_with_retries(target_c, verify_delay, request))
+        done, _ = await asyncio.wait({worker}, timeout=TARGET_TIMEOUT)
+        if done:
+            return worker.result()
+        # A backend may finish connecting despite cancellation. Invalidate this
+        # request before cancelling, without touching a newer caller's event.
+        if request is self._target_request:
+            self._target_request = _TargetRequest()
+        # disconnect() has its own timeout. Leave both locks with the worker
+        # until teardown finishes, even if the BLE deadline expires first.
+        if request.verified:
             return True
+        worker.cancel()
+        _LOGGER.warning("Target verification timed out for %s", self.device_name)
+        return False
 
-        if self._auth_failed_at and (time.time() - self._auth_failed_at) < self._auth_retry_interval:
-            _LOGGER.warning(
-                "Cannot set target temperature for %s: "
-                "auth failure %.0f min ago, retrying after %d min "
-                "(save integration options to reset sooner)",
-                self.device_name,
-                (time.time() - self._auth_failed_at) / 60,
-                self._auth_retry_interval // 60,
-            )
-            return False
-
-        _LOGGER.info(
-            "Setting target temperature for %s to %.1f°C",
-            self.device_name,
-            target_c,
-        )
-        last_error = None
-        for attempt in range(1, MAX_RETRIES + 1):
+    async def _set_target_with_retries(
+        self, target_c: float, verify_delay: float, request: _TargetRequest
+    ) -> bool:
+        uncertain = False
+        for attempt in range(TARGET_ATTEMPTS):
+            if request is not self._target_request:
+                return False
             try:
-                self._refresh_ble_device()
-            except ConnectionError as err:
-                last_error = err
-                _LOGGER.warning(
-                    "Set target verified attempt %d/%d skipped for %s: %s",
-                    attempt,
-                    MAX_RETRIES,
-                    self.device_name,
-                    err,
-                )
-            else:
                 async with self._device_lock:
-                    proxy_sem = _get_proxy_semaphore(self._resolve_proxy_source())
-                    try:
-                        await asyncio.wait_for(
-                            proxy_sem.acquire(), timeout=CMD_LOCK_TIMEOUT
-                        )
-                    except asyncio.TimeoutError:
-                        _LOGGER.warning(
-                            "BLE proxy busy for >%.0fs, cannot set target temperature for %s",
-                            CMD_LOCK_TIMEOUT,
-                            self.device_name,
-                        )
+                    if request is not self._target_request:
                         return False
-
-                    try:
-                        # Connection 1: send the set command
-                        await self._client.connect()
-                        # The write can succeed even if its acknowledgement is lost.
-                        self._confirmed_target = None
-                        await self._client.async_rpc_call(
-                            "TRV.SetTarget", {"id": 0, "target_C": target_c}
-                        )
-                        await self._client.disconnect()
-
-                        # Wait for the TRV to apply the new target before reading back
-                        await asyncio.sleep(verify_delay)
-
-                        # Keep verification on a fresh connection after the apply delay.
-                        self._refresh_ble_device()
-                        await self._client.connect()
-                        status = await self._client.async_get_status()
-                        self._apply_status(status)
-                        await self._sync_schedule(status.schedule_rev)
-                        self.async_update_listeners()
-                        await self._client.disconnect()
-
-                        if status.target_C is not None and abs(status.target_C - target_c) < 0.1:
-                            _LOGGER.info(
-                                "Target temperature verified for %s: %.1f°C "
-                                "(attempt %d/%d)",
-                                self.device_name,
-                                status.target_C,
-                                attempt,
-                                MAX_RETRIES,
-                            )
-                            return True
-
-                        _LOGGER.warning(
-                            "Target temperature mismatch for %s: "
-                            "requested=%.1f, got=%.1f (attempt %d/%d)",
-                            self.device_name,
-                            target_c,
-                            status.target_C or 0,
-                            attempt,
-                            MAX_RETRIES,
-                        )
-                    except Exception as err:
-                        last_error = err
-                        _LOGGER.warning(
-                            "Set target verified attempt %d/%d failed for %s: %s",
-                            attempt,
-                            MAX_RETRIES,
-                            self.device_name,
-                            err,
-                        )
-                        try:
-                            await self._client.disconnect()
-                        except Exception:
-                            pass
-                        if isinstance(err, RpcRejectedError):
+                    if (
+                        not uncertain
+                        and self._confirmed_target is not None
+                        and abs(self._confirmed_target - target_c) < 0.1
+                        and time.time() - self._confirmed_target_at < TARGET_CONFIRM_MAX_AGE
+                    ):
+                        return True
+                    if (
+                        self._auth_failed_at
+                        and time.time() - self._auth_failed_at < self._auth_retry_interval
+                    ):
+                        return False
+                    self._refresh_ble_device()
+                    async with _get_proxy_semaphore(self._resolve_proxy_source()):
+                        if request is not self._target_request:
                             return False
-                        if self._is_bond_failure(err):
-                            self._auth_failed_at = time.time()
-                            _LOGGER.warning(
-                                "Bond/auth failure setting target for %s — "
-                                "backing off for %d min to protect bond table. "
-                                "Save integration options to retry sooner (e.g. after re-pairing).",
-                                self.device_name,
-                                self._auth_retry_interval // 60,
+                        try:
+                            await self._client.connect()
+                            if request is not self._target_request:
+                                return False
+                            if uncertain:
+                                # A missing reply does not imply a failed write.
+                                actual = await self._read_target()
+                                if actual is None:
+                                    return False
+                                if abs(actual - target_c) < 0.1:
+                                    request.verified = True
+                                    return True
+                                if request is not self._target_request:
+                                    return False
+                            self._confirmed_target = None
+                            uncertain = True
+                            await self._client.async_rpc_call(
+                                "TRV.SetTarget", {"id": 0, "target_C": target_c}
                             )
-                            self._notify_bond_failure()
-                    finally:
-                        proxy_sem.release()
+                            await asyncio.sleep(verify_delay)
+                            actual = await self._read_target()
+                            uncertain = actual is None
+                            if actual is not None and abs(actual - target_c) < 0.1:
+                                request.verified = True
+                                return True
+                        finally:
+                            # A report during the write may predate its application.
+                            if uncertain:
+                                self._confirmed_target = None
+                            await self._client.disconnect()
+            except Exception as err:
+                _LOGGER.warning(
+                    "SetTarget attempt %d for %s failed: %r", attempt + 1, self.device_name, err
+                )
+                if not self._retry_transport_error(err):
+                    return False
 
-                    if self._auth_failed_at:
-                        return False
-
-            if attempt < MAX_RETRIES:
-                await asyncio.sleep(RETRY_DELAY)
-
-        _LOGGER.warning(
-            "Failed to verify target temperature %.1f for %s after %d attempts: %s",
-            target_c,
-            self.device_name,
-            MAX_RETRIES,
-            last_error,
-        )
+            if attempt + 1 < TARGET_ATTEMPTS and request is self._target_request:
+                request.wake.clear()
+                try:
+                    async with asyncio.timeout(RETRY_DELAY):
+                        await request.wake.wait()
+                except TimeoutError:
+                    pass
         return False
 
     async def async_set_external_temperature(self, temp_c: float) -> bool:
@@ -1183,43 +1187,26 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             )
             return COMMAND_FAILED
 
-        # A replay can duplicate a rule or undo a newer edit during backoff.
-        attempts = 1 if method in schedule.WRITES else MAX_RETRIES
-        last_error = None
-        for attempt in range(1, attempts + 1):
-            # Get fresh BLE device reference before each attempt.
-            # Raises ConnectionError when the current device reference points at
-            # the wrong proxy — skip rather than waste time on a doomed attempt.
+        # A newer mode or flag command can run during the retry delay. Do not
+        # replay an older setting. External temperature updates are rate-limited.
+        replay_safe = method in {
+            "Trv.GetConfig", "Shelly.GetDeviceInfo", "TRV.GetStatus", schedule.LIST,
+            "TRV.SetExternalTemperature",
+        }
+        for attempt in range(1, MAX_RETRIES + 1):
+            dispatched = False
             try:
-                self._refresh_ble_device()
-            except ConnectionError as err:
-                last_error = err
-                _LOGGER.warning(
-                    "RPC %s attempt %d/%d skipped for %s: %s",
-                    method,
-                    attempt,
-                    attempts,
-                    self.device_name,
-                    err,
-                )
-            else:
                 async with self._device_lock:
+                    self._refresh_ble_device()
                     proxy_sem = _get_proxy_semaphore(self._resolve_proxy_source())
                     try:
-                        await asyncio.wait_for(
-                            proxy_sem.acquire(), timeout=CMD_LOCK_TIMEOUT
-                        )
-                    except asyncio.TimeoutError:
-                        _LOGGER.warning(
-                            "BLE proxy busy for >%.0fs, cannot execute %s for %s",
-                            CMD_LOCK_TIMEOUT,
-                            method,
-                            self.device_name,
-                        )
+                        await asyncio.wait_for(proxy_sem.acquire(), timeout=CMD_LOCK_TIMEOUT)
+                    except TimeoutError:
+                        _LOGGER.warning("BLE proxy busy for %s", self.device_name)
                         return COMMAND_FAILED
-
                     try:
                         await self._client.connect()
+                        dispatched = True
                         result = await self._client.async_rpc_call(method, params)
                         if self.state.status.schedule_rev is not None:
                             if method == schedule.LIST:
@@ -1228,52 +1215,21 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                             elif method in schedule.WRITES:
                                 await self._read_schedule()
                                 self.async_update_listeners()
-                        await self._client.disconnect()
                         return result
-                    except Exception as err:
-                        last_error = err
-                        _LOGGER.warning(
-                            "RPC %s attempt %d/%d failed for %s: %s",
-                            method,
-                            attempt,
-                            attempts,
-                            self.device_name,
-                            err,
-                        )
+                    finally:
                         try:
                             await self._client.disconnect()
-                        except Exception:
-                            pass
-                        if isinstance(err, RpcRejectedError):
-                            return COMMAND_FAILED
-                        if method in schedule.WRITES and self.schedule_rules is not None:
-                            self.schedule_rules = None
-                            self.async_update_listeners()
-                        if self._is_bond_failure(err):
-                            self._auth_failed_at = time.time()
-                            _LOGGER.warning(
-                                "Bond/auth failure executing RPC %s for %s — "
-                                "backing off for %d min to protect bond table. "
-                                "Save integration options to retry sooner (e.g. after re-pairing).",
-                                method,
-                                self.device_name,
-                                self._auth_retry_interval // 60,
-                            )
-                            self._notify_bond_failure()
-                    finally:
-                        proxy_sem.release()
-
-                    if self._auth_failed_at:
-                        return COMMAND_FAILED
-
-            if attempt < attempts:
+                        finally:
+                            proxy_sem.release()
+            except Exception as err:
+                _LOGGER.warning(
+                    "RPC %s attempt %d for %s failed: %r", method, attempt, self.device_name, err
+                )
+                if dispatched and method in schedule.WRITES and not isinstance(err, RpcRejectedError):
+                    self.schedule_rules = None
+                    self.async_update_listeners()
+                if not self._retry_transport_error(err) or (dispatched and not replay_safe):
+                    return COMMAND_FAILED
+            if attempt < MAX_RETRIES:
                 await asyncio.sleep(RETRY_DELAY)
-
-        _LOGGER.warning(
-            "RPC %s failed for %s (attempts: %d): %s",
-            method,
-            self.device_name,
-            attempts,
-            last_error,
-        )
         return COMMAND_FAILED
