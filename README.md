@@ -116,6 +116,17 @@ RPC Commands (active, on-demand + 5min poll)
 
 ## Troubleshooting
 
+### Slow BLE connections on Ethernet proxies
+
+On an ESP32 Ethernet proxy using Bluedroid, try this ESPHome build flag and reflash the proxy.
+It extended the connection scan window from 30/60 to 60/60 ms in our test.
+
+```yaml
+esphome:
+  build_flags:
+    - "-DBTM_BLE_SCAN_FAST_WIN=BTM_BLE_SCAN_FAST_INT"
+```
+
 ### "Unknown error (19)" — stale BLE bond
 
 > [!NOTE]
