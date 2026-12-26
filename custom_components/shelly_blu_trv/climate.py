@@ -146,10 +146,8 @@ class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):
             )
             self.coordinator.state.status.boost_active = True
         elif preset_mode == PRESET_NONE:
-            if self.coordinator.state.status.boost_active:
-                await self.coordinator.async_write_command(
-                    "TRV.ClearBoost", {"id": 0}
-                )
+            # A cancelled caller or lost reply can leave the local flag stale.
+            await self.coordinator.async_write_command("TRV.ClearBoost", {"id": 0})
             self.coordinator.state.status.boost_active = False
 
         self._handle_coordinator_update()

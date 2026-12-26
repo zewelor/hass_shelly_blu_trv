@@ -134,6 +134,18 @@ async def _shielded(coro: Any) -> Any:
     return await asyncio.shield(_start_task(coro))
 
 
+async def _wait_for_retry(wake: asyncio.Event | None) -> None:
+    """Wait outside the device and proxy locks until woken or ready to retry."""
+    if wake is None:
+        await asyncio.sleep(RETRY_DELAY)
+        return
+    try:
+        async with asyncio.timeout(RETRY_DELAY):
+            await wake.wait()
+    except TimeoutError:
+        pass
+
+
 def _get_proxy_semaphore(proxy_source: str | None) -> _ProxySemaphore:
     """Return the semaphore for *proxy_source*, creating it on first use."""
     if proxy_source is None:
@@ -271,6 +283,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         # None means unknown. Only a confirmed empty list removes all switches.
         self.schedule_rules: dict[int, dict[str, Any]] | None = None
         self._listed_revision: int | None = None
+        self._retry_schedule = False
         self.state.model = model
         self.state.firmware = firmware
         self.state.mac = address
@@ -295,6 +308,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         # Set back to False in async_startup_probe() finally block.
         self._poll_timer_unsub: callback | None = None  # cancels the fallback timer
         self._target_request = _TargetRequest()
+        self._pending_settings: dict[str, asyncio.Event] = {}
         # (target, task) of the SetTarget currently in flight, for coalescing
         self._set_target_inflight: tuple[float, asyncio.Task[bool]] | None = None
 
@@ -331,9 +345,11 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         @callback
         def _cancel_all() -> None:
-            # No delayed SetTarget from the old entry may run after a reload.
+            # No delayed setting from the old entry may run after a reload.
             self._target_request.wake.set()
             self._target_request = _TargetRequest()
+            for superseded in self._pending_settings.values():
+                superseded.set()
             if self._poll_timer_unsub:
                 self._poll_timer_unsub()
                 self._poll_timer_unsub = None
@@ -414,7 +430,31 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         params: dict[str, Any] | None = None,
     ) -> Any:
         """Execute an RPC command with retries (cancellation-safe)."""
-        return await _shielded(self._async_rpc_command_impl(method, params))
+        # Only replace writes to the same setting. Never coalesce actions such
+        # as adding a schedule rule or calibrating the valve.
+        match method, params:
+            case "Trv.SetConfig", {"config": config} if len(config) == 1:
+                key = next(iter(config))
+            case ("TRV.SetFlag" | "TRV.ClearFlag"), {"flag": flag}:
+                key = flag
+            case ("TRV.SetBoost" | "TRV.ClearBoost"), _:
+                key = "boost"
+            case _:
+                return await _shielded(self._async_rpc_command_impl(method, params))
+
+        if previous := self._pending_settings.get(key):
+            previous.set()
+        superseded = self._pending_settings[key] = asyncio.Event()
+
+        async def write_setting() -> Any:
+            try:
+                return await self._async_rpc_command_impl(method, params, superseded)
+            finally:
+                # The caller can be cancelled while the shielded write continues.
+                if self._pending_settings.get(key) is superseded:
+                    del self._pending_settings[key]
+
+        return await _shielded(write_setting())
 
     async def async_write_command(self, method: str, params: dict[str, Any]) -> None:
         """Surface failed entity commands while accepting a null acknowledgement."""
@@ -479,21 +519,31 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             raise vol.Invalid("Duplicate schedule rule ID")
         self._listed_revision = listing["schedule_rev"]
         self.schedule_rules = rules
+        self._retry_schedule = False
 
-    async def _read_schedule(self) -> None:
-        """Use the current connection without retrying a failed optional read."""
+    async def _read_schedule(self, *, retry: bool = False) -> None:
+        """Use the current connection and defer one transient failure to a poll."""
         try:
             result = await self._client.async_rpc_call(schedule.LIST, {"id": 0})
             self._cache_schedule(result)
         except (BleakError, OSError, ValueError, vol.Invalid) as err:
             self.schedule_rules = None
+            self._retry_schedule = (
+                not retry
+                and not isinstance(err, RpcRejectedError)
+                and not _is_auth_error(err)
+                and _is_transient(err)
+            )
             _LOGGER.warning("Cannot refresh schedules for %s: %s", self.device_name, err)
 
     async def _sync_schedule(self, revision: int | None) -> None:
-        """Attempt one automatic read per observed revision, including zero."""
+        """Refresh on a new revision or one pending recovery read."""
         if revision == self.state.status.schedule_rev:
+            if revision is not None and self._retry_schedule:
+                await self._read_schedule(retry=True)
             return
         self.state.status.schedule_rev = revision
+        self._retry_schedule = False
         if revision is None:
             self.schedule_rules = None
         elif self.schedule_rules is None or revision != self._listed_revision:
@@ -1083,11 +1133,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
             if attempt + 1 < TARGET_ATTEMPTS and request is self._target_request:
                 request.wake.clear()
-                try:
-                    async with asyncio.timeout(RETRY_DELAY):
-                        await request.wake.wait()
-                except TimeoutError:
-                    pass
+                await _wait_for_retry(request.wake)
         return False
 
     async def async_set_external_temperature(self, temp_c: float) -> bool:
@@ -1166,6 +1212,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self,
         method: str,
         params: dict[str, Any] | None = None,
+        superseded: asyncio.Event | None = None,
     ) -> Any:
         """Execute an RPC command with retries (connect, send, disconnect).
 
@@ -1197,6 +1244,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             dispatched = False
             try:
                 async with self._device_lock:
+                    if superseded and superseded.is_set():
+                        return COMMAND_FAILED
                     self._refresh_ble_device()
                     proxy_sem = _get_proxy_semaphore(self._resolve_proxy_source())
                     try:
@@ -1205,7 +1254,11 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                         _LOGGER.warning("BLE proxy busy for %s", self.device_name)
                         return COMMAND_FAILED
                     try:
+                        if superseded and superseded.is_set():
+                            return COMMAND_FAILED
                         await self._client.connect()
+                        if superseded and superseded.is_set():
+                            return COMMAND_FAILED
                         dispatched = True
                         result = await self._client.async_rpc_call(method, params)
                         if self.state.status.schedule_rev is not None:
@@ -1225,11 +1278,15 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 _LOGGER.warning(
                     "RPC %s attempt %d for %s failed: %r", method, attempt, self.device_name, err
                 )
+                transient = self._retry_transport_error(err)
                 if dispatched and method in schedule.WRITES and not isinstance(err, RpcRejectedError):
                     self.schedule_rules = None
+                    self._retry_schedule = transient and self.state.status.schedule_rev is not None
                     self.async_update_listeners()
-                if not self._retry_transport_error(err) or (dispatched and not replay_safe):
+                if not transient or (dispatched and not replay_safe):
                     return COMMAND_FAILED
             if attempt < MAX_RETRIES:
-                await asyncio.sleep(RETRY_DELAY)
+                await _wait_for_retry(superseded)
+                if superseded and superseded.is_set():
+                    return COMMAND_FAILED
         return COMMAND_FAILED

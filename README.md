@@ -66,6 +66,12 @@ valve to apply it, then checks the target on the same connection. If the reply
 is lost, it reads the target after reconnecting before deciding whether to resend.
 Identical requests share an operation. A new target replaces any pending writes.
 
+For heat/off, boost, minimum valve position, silent mode and floor heating, a
+new request replaces an unsent command for the same setting on that valve.
+Home Assistant reports the superseded call as failed. A command that has
+already reached the valve cannot be recalled. Explicitly clearing boost always
+sends a command because the local state can be stale after a lost reply.
+
 On a weak link, the integration makes up to four attempts within 60 seconds,
 including time spent waiting for the proxy and connecting. Between attempts it
 releases the proxy and waits for a new Bluetooth advertisement or ten seconds,
@@ -166,7 +172,10 @@ The card reads the in-memory cache. There is no separate polling timer.
 The first supported status and subsequent revision changes trigger a list
 read on the existing BLE connection. Schedule writes also refresh the list on
 that connection. Changes made elsewhere appear after a status poll reports
-the new revision. If a refresh fails, switches become unavailable. Run
+the new revision. If a refresh fails, switches become unavailable. After a
+temporary Bluetooth failure or a lost write reply, the integration tries one
+list read on the next successful status poll. This uses the open connection
+and never repeats the write. If the read fails again, run
 `list_schedule_rules` to refresh manually without waiting for a new revision.
 Valves without a revision still have the actions, with no automatic list reads.
 
@@ -240,6 +249,17 @@ If you have multiple BT proxies, each TRV needs to be paired with each proxy tha
 ### Valve position shows "unknown"
 
 The valve position is only available through active RPC polling (every 5 minutes by default). If the connection fails, the last known value is preserved. The position will update on the next successful poll.
+
+## Running the tests
+
+Use Python 3.14.2 or later in the 3.14 series on Linux. From the repository
+root, run these commands to test Home Assistant with a simulated BLE radio.
+
+```sh
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -r requirements-test.txt
+.venv/bin/python -m unittest discover -s tests -v
+```
 
 ## License
 

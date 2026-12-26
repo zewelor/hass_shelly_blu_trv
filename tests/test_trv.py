@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from bleak_retry_connector import BleakConnectionError, BleakOutOfConnectionSlotsError
 from homeassistant.components import persistent_notification as pn
+from homeassistant.components.climate import HVACMode
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
@@ -194,12 +195,15 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.connect = AsyncMock()
         self.client.disconnect = AsyncMock()
 
-    async def test_unchanged_status_does_not_repeat_mismatched_schedule_read(self):
-        self.client.async_get_status = AsyncMock(
-            return_value=ble.ShellyBluTrvStatus(target_C=20, schedule_rev=1)
-        )
+    def mock_schedule_poll(self, revision):
+        status = ble.ShellyBluTrvStatus(target_C=20, schedule_rev=revision)
+        self.client.async_get_status = AsyncMock(return_value=status)
         self.client.async_get_config = AsyncMock(return_value={"min_valve_position": 0})
         self.client.async_get_device_info = AsyncMock(return_value={})
+        return status
+
+    async def test_unchanged_status_does_not_repeat_mismatched_schedule_read(self):
+        self.mock_schedule_poll(1)
         self.client.async_rpc_call = AsyncMock(
             return_value={"schedule_rev": 2, "rules": []}
         )
@@ -207,6 +211,51 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await self.c._async_update(None)
         self.client.async_rpc_call.assert_awaited_once_with(
             "Trv.ListScheduleRules", {"id": 0}
+        )
+
+    async def test_schedule_retry_is_limited_to_one_follow_up_poll(self):
+        status = self.mock_schedule_poll(0)
+        rpc = self.client.async_rpc_call = AsyncMock(
+            side_effect=[
+                TimeoutError(),
+                TimeoutError(),
+                {"schedule_rev": 1, "rules": []},
+            ]
+        )
+        for expected in (1, 2, 2):
+            await self.c._async_update(None)
+            self.assertEqual(rpc.await_count, expected)
+            self.assertIsNone(self.c.schedule_rules)
+        status.schedule_rev = 1
+        await self.c._async_update(None)
+        self.assertEqual(self.c.schedule_rules, {})
+        self.assertEqual(self.client.connect.await_count, 4)
+
+    async def test_schedule_rejection_does_not_queue_another_read(self):
+        self.mock_schedule_poll(1)
+        rpc = self.client.async_rpc_call = AsyncMock(
+            side_effect=ble.RpcRejectedError("unknown method")
+        )
+        await self.c._async_update(None)
+        await self.c._async_update(None)
+        rpc.assert_awaited_once_with("Trv.ListScheduleRules", {"id": 0})
+
+    async def test_lost_schedule_write_reply_refreshes_only_the_list(self):
+        self.c.state.status.schedule_rev = 0
+        self.mock_schedule_poll(0)
+        rpc = self.client.async_rpc_call = AsyncMock(
+            side_effect=[TimeoutError(), {"schedule_rev": 0, "rules": []}]
+        )
+        result = await self.c.async_rpc_command(
+            "Trv.RemoveScheduleRule", {"id": 0, "rule_id": 1}
+        )
+        self.assertIs(result, COMMAND_FAILED)
+        await self.c._async_update(None)
+        await self.c._async_update(None)
+        self.assertEqual(self.c.schedule_rules, {})
+        self.assertEqual(
+            [call.args[0] for call in rpc.await_args_list],
+            ["Trv.RemoveScheduleRule", "Trv.ListScheduleRules"],
         )
 
     async def test_status_rejection_is_not_a_bond_failure(self):
@@ -259,6 +308,120 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIs(await self.c.async_rpc_command(method), COMMAND_FAILED)
                 self.client.async_rpc_call.assert_awaited_once()
+
+    async def test_new_mode_supersedes_failed_connection_before_retry(self):
+        climate = ShellyBluTrvClimate(self.c)
+        climate.async_write_ha_state = Mock()
+        failed = asyncio.Event()
+
+        async def connect():
+            if not failed.is_set():
+                failed.set()
+                raise BleakConnectionError("timeout")
+
+        self.client.connect.side_effect = connect
+        rpc = self.client.async_rpc_call = AsyncMock(return_value=None)
+        self.enterContext(patch.object(co, "RETRY_DELAY", 10))
+        async with asyncio.timeout(1):
+            older = asyncio.create_task(climate.async_set_hvac_mode(HVACMode.HEAT))
+            await failed.wait()
+            await climate.async_set_hvac_mode(HVACMode.OFF)
+            with self.assertRaises(HomeAssistantError):
+                await older
+        rpc.assert_awaited_once_with(
+            "Trv.SetConfig", {"id": 0, "config": {"enable": False}}
+        )
+        self.assertEqual(climate.hvac_mode, HVACMode.OFF)
+
+    async def test_boost_cancel_while_connecting_prevents_late_start(self):
+        climate = ShellyBluTrvClimate(self.c)
+        climate.async_write_ha_state = Mock()
+        connecting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def connect():
+            connecting.set()
+            await release.wait()
+
+        self.client.connect.side_effect = connect
+        rpc = self.client.async_rpc_call = AsyncMock(return_value=None)
+        start = asyncio.create_task(climate.async_set_preset_mode("boost"))
+        await asyncio.wait_for(connecting.wait(), 1)
+        asyncio.get_running_loop().call_soon(release.set)
+        await climate.async_set_preset_mode("none")
+        with self.assertRaises(HomeAssistantError):
+            await start
+        self.assertFalse(self.c.state.status.boost_active)
+        self.assertNotIn("TRV.SetBoost", [call.args[0] for call in rpc.await_args_list])
+
+    async def test_clear_boost_after_caller_cancelled_during_write(self):
+        climate = ShellyBluTrvClimate(self.c)
+        climate.async_write_ha_state = Mock()
+        sent = asyncio.Event()
+        release = asyncio.Event()
+        disconnected = asyncio.Event()
+
+        async def send(method, params):
+            sent.set()
+            await release.wait()
+
+        rpc = self.client.async_rpc_call = AsyncMock(side_effect=send)
+        self.client.disconnect.side_effect = disconnected.set
+        start = asyncio.create_task(climate.async_set_preset_mode("boost"))
+        await asyncio.wait_for(sent.wait(), 1)
+        start.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await start
+        release.set()
+        await asyncio.wait_for(disconnected.wait(), 1)
+        await climate.async_set_preset_mode("none")
+        self.assertEqual(
+            [call.args[0] for call in rpc.await_args_list],
+            ["TRV.SetBoost", "TRV.ClearBoost"],
+        )
+
+    async def test_unrelated_setting_does_not_cancel_heat_retry(self):
+        self.client.connect.side_effect = [TimeoutError(), None, None]
+        rpc = self.client.async_rpc_call = AsyncMock(return_value=None)
+        heat = {"id": 0, "config": {"enable": True}}
+        position = {"id": 0, "config": {"min_valve_position": 5}}
+        await asyncio.gather(
+            self.c.async_write_command("Trv.SetConfig", heat),
+            self.c.async_write_command("Trv.SetConfig", position),
+        )
+        self.assertCountEqual(
+            [call.args[1] for call in rpc.await_args_list], [position, heat]
+        )
+
+    async def test_unload_stops_pending_mode_without_writing(self):
+        with (
+            patch.object(co.ActiveBluetoothDataUpdateCoordinator, "async_start"),
+            patch.object(co, "async_track_time_interval"),
+        ):
+            unload = self.c.async_start()
+        self.client.connect.side_effect = unload
+        rpc = self.client.async_rpc_call = AsyncMock(return_value=None)
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_write_command(
+                "Trv.SetConfig", {"id": 0, "config": {"enable": True}}
+            )
+        rpc.assert_not_awaited()
+        self.client.disconnect.assert_awaited_once()
+
+    async def test_opposite_flag_commands_share_only_their_own_setting(self):
+        rpc = self.client.async_rpc_call = AsyncMock(return_value=None)
+        silent = {"id": 0, "flag": "silent_mode"}
+        floor = {"id": 0, "flag": "floor_heating"}
+        results = await asyncio.gather(
+            self.c.async_rpc_command("TRV.SetFlag", silent),
+            self.c.async_rpc_command("TRV.SetFlag", floor),
+            self.c.async_rpc_command("TRV.ClearFlag", silent),
+        )
+        self.assertEqual(results, [COMMAND_FAILED, None, None])
+        self.assertEqual(
+            [call.args for call in rpc.await_args_list],
+            [("TRV.SetFlag", floor), ("TRV.ClearFlag", silent)],
+        )
 
     async def test_gatt_security_errors_pause_commands(self):
         for code, reason in (

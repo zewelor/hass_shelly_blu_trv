@@ -373,6 +373,52 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HomeAssistantError):
             await self.action("add_schedule_rule", timespec="0 0 8 * * *", pos=0)
 
+    async def test_schedule_switch_recovers_on_next_poll_without_another_write(self):
+        client = self.coordinator.client
+        client.async_get_status = AsyncMock(
+            return_value=ShellyBluTrvStatus(target_C=20, schedule_rev=0)
+        )
+        client.async_get_config = AsyncMock(return_value={"min_valve_position": 0})
+        client.async_get_device_info = AsyncMock(return_value={})
+        rule = {"rule_id": 0, "timespec": "0 30 5 * * *", "target_C": 21.5}
+        rpc = client.async_rpc_call = AsyncMock(
+            side_effect=[
+                TimeoutError(),
+                {"schedule_rev": 0, "rules": [{**rule, "enable": True}]},
+                None,
+                TimeoutError(),
+                {"schedule_rev": 1, "rules": [{**rule, "enable": False}]},
+            ]
+        )
+
+        async def poll():
+            await self.coordinator._async_update(None)
+            await self.hass.async_block_till_done()
+
+        await poll()
+        self.assertEqual(client.connect.await_count, 1)
+        self.assertEqual(rpc.await_count, 1)
+        await poll()
+        (switch,) = [
+            s for s in self.hass.states.async_all("switch") if "rule_id" in s.attributes
+        ]
+        self.assertEqual(switch.state, "on")
+        with self.assertRaises(HomeAssistantError):
+            await self.hass.services.async_call(
+                "switch", "turn_off", {"entity_id": switch.entity_id}, blocking=True
+            )
+        self.assertEqual(self.hass.states.get(switch.entity_id).state, "unavailable")
+        await poll()
+        self.assertEqual(self.hass.states.get(switch.entity_id).state, "off")
+        await poll()
+        self.assertEqual(client.connect.await_count, 5)
+        self.assertEqual(
+            [call.args[0] for call in rpc.await_args_list],
+            ["Trv.ListScheduleRules"] * 2
+            + ["Trv.UpdateScheduleRule"]
+            + ["Trv.ListScheduleRules"] * 2,
+        )
+
     async def test_schedule_switches_follow_revision_and_confirm_writes(self):
         c = self.coordinator
         rule = {

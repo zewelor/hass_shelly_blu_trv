@@ -10,15 +10,39 @@ on:
 permissions: {}
 
 jobs:
+  test:
+    name: Home Assistant tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-test.txt
+      - name: Run integration and BLE tests
+        run: python -m unittest discover -s tests -v
+
   validate-hacs:
     runs-on: ubuntu-latest
     name: Validate with HACS
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: HACS validation
-        uses: hacs/action@main
+        uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa # main, 2026-12-26
         with:
           category: integration
+          comment: false
           # brands check requires domain in home-assistant/brands repo; ignored
           # here because HA 2026.3 brands proxy API allows local brand/ images
           # directly in the integration — remove this once hacs/action supports it
@@ -27,7 +51,12 @@ jobs:
   validate-hassfest:
     runs-on: ubuntu-latest
     name: Validate with hassfest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Hassfest validation
-        uses: home-assistant/actions/hassfest@master
+        uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235 # master, 2026-12-26
