@@ -238,6 +238,11 @@ esphome:
 
 ### Bluetooth authentication failed
 
+After a Home Assistant restart or entry reload, the first authentication failure
+before a successful pairing or status read pauses Bluetooth requests for 5 minutes
+without a notification. If authentication fails again before either succeeds,
+the integration notifies you and pauses requests for 30 minutes.
+
 If control still fails after the retry delay, put the affected TRV in [BLE pairing mode](#pairing).
 While `bLE` flashes, reload just its entry in Home Assistant and press **Refresh status**.
 A disconnect (error 19) alone does not mean you need to reset the TRV or proxy.

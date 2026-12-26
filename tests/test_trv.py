@@ -269,15 +269,48 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c._auth_failed_at, 0)
         self.assertEqual(self.c.state.last_rpc_poll, 0)
 
-    async def test_transport_auth_failure_still_backs_off(self):
+    async def test_first_auth_failure_after_restart_recovers_without_notice(self):
+        changes = self.watch_notifications()
         self.client.async_get_status = AsyncMock(
-            side_effect=ble.BleakError("Insufficient encryption")
+            side_effect=[ble.BleakError("Insufficient encryption"), ble.ShellyBluTrvStatus(pos=42)]
         )
-        self.c._notify_bond_failure = Mock()
-        await self.c._async_update(None)
-        await self.c._async_update(None)
+        self.client.async_get_config = AsyncMock(return_value={})
+        self.client.async_get_device_info = AsyncMock(return_value={})
+        await self.c.async_poll_status()
+        await self.c.async_poll_status()
         self.client.connect.assert_awaited_once()
-        self.c._notify_bond_failure.assert_called_once()
+        self.assertEqual(changes, [])
+
+        self.c._auth_failed_at -= 300
+        await self.c.async_poll_status()
+        self.assertEqual(self.c.state.status.pos, 42)
+        self.assertEqual(changes, [])
+
+    async def test_queued_requests_respect_startup_auth_pause(self):
+        async def denied():
+            await asyncio.sleep(0)  # Let the other requests queue behind this poll.
+            raise ble.BleakError("Insufficient encryption")
+
+        changes = self.watch_notifications()
+        self.client.async_get_status = AsyncMock(side_effect=denied)
+        self.client.async_rpc_call = AsyncMock()
+        _, _, result = await asyncio.gather(
+            self.c.async_poll_status(),
+            self.c.async_poll_status(),
+            self.c.async_rpc_command("TRV.GetStatus", {"id": 0}),
+        )
+        self.client.connect.assert_awaited_once()
+        self.assertIs(result, COMMAND_FAILED)
+        self.assertEqual(changes, [])
+
+    async def test_failed_probe_preserves_auth_pause(self):
+        denied = ble.BleakError("Insufficient encryption")
+        self.client.async_get_status = AsyncMock(side_effect=denied)
+        self.client.async_set_time = AsyncMock(side_effect=denied)
+        await self.c.async_poll_status()
+        await self.c.async_startup_probe()
+        await self.c.async_poll_status()
+        self.client.async_get_status.assert_awaited_once()
 
     async def test_dropped_link_retries_the_read_without_an_auth_notice(self):
         for error in (
@@ -466,10 +499,13 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         changes = self.watch_notifications()
         denied = ble.BleakError("Insufficient encryption")
         self.client.async_get_status = AsyncMock(
-            side_effect=[denied, ble.ShellyBluTrvStatus(pos=0), denied]
+            side_effect=[denied, denied, ble.ShellyBluTrvStatus(pos=0), denied]
         )
         self.client.async_get_config = AsyncMock(return_value={})
         self.client.async_get_device_info = AsyncMock(return_value={})
+        await self.c._async_update(None)
+        self.assertEqual(changes, [])
+        self.c._auth_failed_at -= 300
         await self.c._async_update(None)
         self.assertEqual(changes[0][0], pn.UpdateType.ADDED)
         notice_id, notice = next(iter(changes[0][1].items()))
@@ -480,7 +516,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changes[-1], (pn.UpdateType.REMOVED, {notice_id: notice}))
         await self.c._async_update(None)
         self.assertEqual(changes[-1][0], pn.UpdateType.ADDED)
-        self.assertIn(notice_id, changes[-1][1])
+        self.assertIn("5 min", changes[-1][1][notice_id]["message"])
 
     async def test_old_coordinator_cannot_change_reloaded_entry_notice(self):
         changes = self.watch_notifications()
@@ -490,6 +526,8 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             old.hass, Mock(), "test", "test", config_entry_id="entry"
         )
         old.hass.data[DOMAIN]["entry"] = current
+        current._retry_transport_error(denied)
+        current._auth_failed_at -= 300
         current._retry_transport_error(denied)
         old._apply_status(ble.ShellyBluTrvStatus(pos=0))
         old._retry_transport_error(denied)

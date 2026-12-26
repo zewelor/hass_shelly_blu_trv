@@ -69,9 +69,7 @@ CMD_LOCK_TIMEOUT = 120.0   # seconds: fail user command if BLE is busy
 # Pause after a security failure. A peer disconnect alone is not evidence of one.
 AUTH_RETRY_INTERVAL = 1800  # 30 minutes
 
-# Shorter backoff for a TRV whose link was secured successfully earlier in this
-# session: its bond is known to work, so repeated encryption failures are most
-# likely intermittent (seen on firmware 1.5.x) rather than a lost bond.
+# Allow an earlier retry on the first failure after setup or a working link.
 SHORT_AUTH_RETRY_INTERVAL = 300  # 5 minutes
 
 # Per-proxy semaphore pool – serialises BLE connections through the same
@@ -588,16 +586,6 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             self._client.set_ble_device(service_info.device, rssi=service_info.rssi)
 
         # --- Status poll (TRV.GetStatus) ---
-        if self._auth_failed_at and (time.time() - self._auth_failed_at) < self._auth_retry_interval:
-            _LOGGER.debug(
-                "Skipping poll for %s: auth failure %.0f min ago, retrying after %d min "
-                "(save integration options to reset sooner)",
-                self.device_name,
-                (time.time() - self._auth_failed_at) / 60,
-                self._auth_retry_interval // 60,
-            )
-            return
-
         last_error = None
         for attempt in range(1, MAX_RETRIES + 1):
             # Always refresh the BLE device reference before each attempt.
@@ -625,6 +613,16 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 # valve position to stay empty.  Waiting is safe: the disconnect
                 # timeout in shelly_ble.py bounds the worst-case lock hold time.
                 async with self._device_lock:
+                    if self._auth_paused():
+                        _LOGGER.debug(
+                            "Skipping poll for %s: auth failure %.0f min ago, retrying after %d min "
+                            "(save integration options to reset sooner)",
+                            self.device_name,
+                            (time.time() - self._auth_failed_at) / 60,
+                            self._auth_retry_interval // 60,
+                        )
+                        return
+
                     try:
                         async with _get_proxy_semaphore(self._resolve_proxy_source()):
                             try:
@@ -823,26 +821,18 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         )
         self._bond_failure_notified = True
 
-    def _retry_transport_error(self, err: Exception) -> bool:
-        """Apply bond protection and retry only transient transport failures.
+    def _auth_paused(self) -> bool:
+        """Check under the device lock so queued requests see the latest failure."""
+        return self._auth_failed_at > 0 and (
+            time.time() - self._auth_failed_at < self._auth_retry_interval
+        )
 
-        Up to MAX_TRANSIENT_PAIR_FAILURES failed pair() calls in a row on a TRV
-        whose link was already secured in this session are transient (the bond
-        is fine; a later attempt normally succeeds), so they are retried
-        instead of pausing.  Beyond that such a TRV backs off for
-        SHORT_AUTH_RETRY_INTERVAL; any other auth failure for the full
-        AUTH_RETRY_INTERVAL.
-        """
+    def _retry_transport_error(self, err: Exception) -> bool:
+        """Retry transient errors and pause on persistent authentication failures."""
         if isinstance(err, RpcRejectedError):
             return False
         if not _is_auth_error(err):
             return _is_transient(err)
-        # A TRV that encrypted successfully this session gets the short backoff.
-        self._auth_retry_interval = (
-            SHORT_AUTH_RETRY_INTERVAL
-            if self._client.link_secured_before
-            else AUTH_RETRY_INTERVAL
-        )
         if self._client.transient_pair_failure:
             _LOGGER.debug(
                 "One-off encryption failure for %s (bond worked earlier this "
@@ -851,6 +841,14 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 err,
             )
             return True
+        # A bonded proxy can read status without calling pair() again.
+        link_worked = self._client.link_secured_before or self.state.last_rpc_poll > 0
+        first_startup_failure = not link_worked and not self._auth_failed_at
+        self._auth_retry_interval = (
+            SHORT_AUTH_RETRY_INTERVAL
+            if link_worked or first_startup_failure
+            else AUTH_RETRY_INTERVAL
+        )
         _LOGGER.warning(
             "BLE authentication failed for %s, backing off for %ds: %s",
             self.device_name,
@@ -858,7 +856,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             err,
         )
         self._auth_failed_at = time.time()
-        self._notify_bond_failure()
+        if not first_startup_failure:
+            self._notify_bond_failure()
         return False
 
     async def async_poll_status(self) -> None:
@@ -896,56 +895,48 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             proxy_source = self._resolve_proxy_source()
             semaphore = _get_proxy_semaphore(proxy_source)
             try:
-                async with semaphore:
-                    async with self._device_lock:
-                        # _refresh_ble_device() sets the source hint and updates
-                        # the BLE device reference to the preferred proxy.  It
-                        # raises ConnectionError if no valid device is available,
-                        # which is caught below.  connect() then enforces the
-                        # source-hint guard before calling establish_connection,
-                        # preventing bleak-retry-connector from falling back to
-                        # the wrong proxy (e.g. tempsensor-wz).
-                        self._refresh_ble_device()
-                        # Hard timeout on connect: bleak-retry-connector retries
-                        # aggressively for fast failures (TERMINATE_PEER_USER)
-                        # and can spend 80+ seconds on 9 internal attempts, blowing
-                        # past the TRV's 30-second pairing window.  25 s gives one
-                        # real connection attempt with GATT discovery headroom.
-                        await asyncio.wait_for(self._client.connect(), timeout=25.0)
-                        try:
-                            # A GATT write is required to trigger BLE bonding.
-                            # A bare connect+disconnect only does service
-                            # discovery, which works without authentication and
-                            # never triggers the pairing handshake.  The TRV's
-                            # 30-second pairing window waits for a secured write.
-                            # Sys.SetTime is the call Shelly documents for the
-                            # pairing flow and also syncs the TRV clock as a
-                            # useful side effect.
-                            await asyncio.wait_for(
-                                self._client.async_set_time(), timeout=10.0
-                            )
-                            _LOGGER.debug(
-                                "Startup probe RPC succeeded for %s — bonding confirmed",
-                                self.device_name,
-                            )
-                        except Exception as rpc_err:
-                            # A failed startup RPC does not prove a lost bond.
-                            # Let the normal status poll try again.
-                            _LOGGER.debug(
-                                "Startup probe RPC failed for %s: %s",
-                                self.device_name,
-                                rpc_err,
-                            )
-                        finally:
-                            await self._client.disconnect()
-                if self._auth_failed_at:
-                    _LOGGER.debug(
-                        "Startup probe succeeded for %s — clearing auth backoff",
-                        self.device_name,
-                    )
-                    self._auth_failed_at = 0
-                else:
-                    _LOGGER.debug("Startup probe succeeded for %s", self.device_name)
+                async with self._device_lock, semaphore:
+                    # _refresh_ble_device() sets the source hint and updates
+                    # the BLE device reference to the preferred proxy.  It
+                    # raises ConnectionError if no valid device is available,
+                    # which is caught below.  connect() then enforces the
+                    # source-hint guard before calling establish_connection,
+                    # preventing bleak-retry-connector from falling back to
+                    # the wrong proxy (e.g. tempsensor-wz).
+                    self._refresh_ble_device()
+                    # Hard timeout on connect: bleak-retry-connector retries
+                    # aggressively for fast failures (TERMINATE_PEER_USER)
+                    # and can spend 80+ seconds on 9 internal attempts, blowing
+                    # past the TRV's 30-second pairing window.  25 s gives one
+                    # real connection attempt with GATT discovery headroom.
+                    await asyncio.wait_for(self._client.connect(), timeout=25.0)
+                    try:
+                        # A GATT write is required to trigger BLE bonding.
+                        # A bare connect+disconnect only does service
+                        # discovery, which works without authentication and
+                        # never triggers the pairing handshake.  The TRV's
+                        # 30-second pairing window waits for a secured write.
+                        # Sys.SetTime is the call Shelly documents for the
+                        # pairing flow and also syncs the TRV clock as a
+                        # useful side effect.
+                        await asyncio.wait_for(
+                            self._client.async_set_time(), timeout=10.0
+                        )
+                        self._auth_failed_at = 0
+                        _LOGGER.debug(
+                            "Startup probe RPC succeeded for %s — bonding confirmed",
+                            self.device_name,
+                        )
+                    except Exception as rpc_err:
+                        # A failed startup RPC does not prove a lost bond.
+                        # Let the normal status poll try again.
+                        _LOGGER.debug(
+                            "Startup probe RPC failed for %s: %s",
+                            self.device_name,
+                            rpc_err,
+                        )
+                    finally:
+                        await self._client.disconnect()
             except ConnectionError as err:
                 _LOGGER.debug("Startup probe skipped for %s: %s", self.device_name, err)
             except Exception as err:
@@ -1085,10 +1076,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                         and time.time() - self._confirmed_target_at < TARGET_CONFIRM_MAX_AGE
                     ):
                         return True
-                    if (
-                        self._auth_failed_at
-                        and time.time() - self._auth_failed_at < self._auth_retry_interval
-                    ):
+                    if self._auth_paused():
                         return False
                     self._refresh_ble_device()
                     async with _get_proxy_semaphore(self._resolve_proxy_source()):
@@ -1222,18 +1210,6 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         Connection failures are logged but not raised for non-critical
         commands to avoid crashing the websocket API.
         """
-        if self._auth_failed_at and (time.time() - self._auth_failed_at) < self._auth_retry_interval:
-            _LOGGER.warning(
-                "Cannot execute RPC %s for %s: "
-                "auth failure %.0f min ago, retrying after %d min "
-                "(save integration options to reset sooner)",
-                method,
-                self.device_name,
-                (time.time() - self._auth_failed_at) / 60,
-                self._auth_retry_interval // 60,
-            )
-            return COMMAND_FAILED
-
         # A newer mode or flag command can run during the retry delay. Do not
         # replay an older setting. External temperature updates are rate-limited.
         replay_safe = method in {
@@ -1244,6 +1220,18 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             dispatched = False
             try:
                 async with self._device_lock:
+                    if self._auth_paused():
+                        _LOGGER.warning(
+                            "Cannot execute RPC %s for %s: "
+                            "auth failure %.0f min ago, retrying after %d min "
+                            "(save integration options to reset sooner)",
+                            method,
+                            self.device_name,
+                            (time.time() - self._auth_failed_at) / 60,
+                            self._auth_retry_interval // 60,
+                        )
+                        return COMMAND_FAILED
+
                     if superseded and superseded.is_set():
                         return COMMAND_FAILED
                     self._refresh_ble_device()
