@@ -283,7 +283,9 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 return_value=True,
             )
         )
-        self.enterContext(patch.object(co, "_fallback_semaphore", asyncio.Semaphore(1)))
+        self.enterContext(patch.object(co, "_fallback_queue", co._ProxyQueue()))
+        self.enterContext(patch.object(co, "PROXY_COOLDOWN", 0))
+        self.enterContext(patch.object(co.bluetooth, "async_register_advertisement_callback"))
         self.enterContext(patch.object(co, "RETRY_DELAY", 0))
         self.enterContext(patch.object(co, "MAX_RETRIES", 2))
         self.c = co.ShellyBluTrvCoordinator(
@@ -769,13 +771,39 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await self.c.async_set_target_verified(22, 0))
                 backend.disconnect.assert_awaited_once()
                 await asyncio.sleep(0.01)
-                self.assertTrue(co._fallback_semaphore.locked())
+                self.assertTrue(co._fallback_queue.locked())
                 self.assertTrue(self.c._device_lock.locked())
             finally:
                 release.set()
                 async with asyncio.timeout(0.5):
                     async with self.c._device_lock:
-                        self.assertFalse(co._fallback_semaphore.locked())
+                        self.assertFalse(co._fallback_queue.locked())
+        self.assertEqual(self.client.ble_attempts[-1]["deadline_stage"], "disconnect")
+
+    async def test_stale_gatt_write_times_the_internal_disconnect_separately(self):
+        del self.client.connect, self.client.disconnect
+        self.client._ble_device = ble.BLEDevice("test", "valve", {})
+        clock = Mock(return_value=1000.0)
+
+        async def close():
+            clock.return_value += 6
+
+        backend = Mock(mtu_size=247)
+        backend.write_gatt_char = AsyncMock(side_effect=ble.BleakError("error=3"))
+        backend.clear_cache = AsyncMock()
+        backend.disconnect = AsyncMock(side_effect=close)
+        with (
+            patch.object(ble, "establish_connection", AsyncMock(return_value=backend)),
+            patch.object(co, "monotonic", clock),
+        ):
+            result = await self.c.async_rpc_command("TRV.ClearBoost", {"id": 0})
+        self.assertIs(result, co.COMMAND_FAILED)
+        backend.disconnect.assert_awaited_once()
+        record = self.client.ble_attempts[-1]
+        self.assertEqual(record["failed_stage"], "response")
+        self.assertEqual(record["ms"]["disconnect"], 6000)
+        self.assertEqual(record["ms"]["response"], 0)
+        self.assertEqual(record["total_ms"], 6000)
 
     async def test_confirmed_target_deadline_during_disconnect(self):
         self.client.async_rpc_call = AsyncMock()
@@ -786,13 +814,13 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(co, "TARGET_TIMEOUT", 0.05):
                 result = await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5)
             self.client.disconnect.assert_awaited_once()
-            self.assertTrue(co._fallback_semaphore.locked())
+            self.assertTrue(co._fallback_queue.locked())
             self.assertTrue(self.c._device_lock.locked())
             self.assertTrue(result)
         finally:
             release.set()
             await asyncio.sleep(0)
-        self.assertFalse(co._fallback_semaphore.locked())
+        self.assertFalse(co._fallback_queue.locked())
 
     async def test_verify_after_delay_on_same_connection(self):
         self.client.async_rpc_call = AsyncMock()
@@ -842,7 +870,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         request = asyncio.create_task(self.c.async_set_target_verified(22, 0))
         await failed.wait()
         await asyncio.sleep(0)
-        self.assertFalse(co._fallback_semaphore.locked())
+        self.assertFalse(co._fallback_queue.locked())
         self.assertFalse(self.c._device_lock.locked())
         self.client.connect.assert_awaited_once()
         self.c._async_handle_bluetooth_event(info, None)
@@ -907,7 +935,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             result = await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5)
             self.assertIs(result, False)
         self.client.disconnect.assert_awaited_once()
-        self.assertFalse(co._fallback_semaphore.locked())
+        self.assertFalse(co._fallback_queue.locked())
 
     async def test_connect_returning_after_timeout_cannot_write(self):
         async def late_connect():
@@ -934,11 +962,11 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(
                     await asyncio.wait_for(self.c.async_set_target_verified(22, 0), 0.5)
                 )
-            self.assertTrue(co._fallback_semaphore.locked())
+            self.assertTrue(co._fallback_queue.locked())
         finally:
             release.set()
             await asyncio.sleep(0)
-        self.assertFalse(co._fallback_semaphore.locked())
+        self.assertFalse(co._fallback_queue.locked())
 
     async def test_old_report_during_lost_write_cannot_suppress_new_target(self):
         started, resume = asyncio.Event(), asyncio.Event()

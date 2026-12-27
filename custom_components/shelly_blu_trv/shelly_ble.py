@@ -11,6 +11,9 @@ import logging
 import re
 import struct
 import time
+from collections import deque
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -319,6 +322,10 @@ class ShellyBluTrvBleClient:
         self._last_pair_failed = False  # pair() failed on the current connection
         self._link_secured_before = False  # pair() has succeeded this session
         self._pair_failures_in_a_row = 0
+        self.ble_attempts: deque[dict[str, Any]] = deque(maxlen=20)
+        self.open_failed = False
+        self.disconnect_error: str | None = None
+        self.disconnect_timer: Callable[[], AbstractContextManager[None]] = nullcontext
         self.first_pair_failure: dict[str, int | str | None] | None = None
 
     @property
@@ -368,6 +375,8 @@ class ShellyBluTrvBleClient:
 
     async def connect(self) -> None:
         """Establish BLE connection."""
+        self.open_failed = False
+        self.disconnect_error = None
         if self._connected and self._client:
             if self._client.is_connected:
                 return
@@ -411,13 +420,17 @@ class ShellyBluTrvBleClient:
             _details,
         )
         connect_started = time.monotonic()
-        self._client = await establish_connection(
-            _pinned_client_class(self._source_hint) if self._source_hint else BleakClient,
-            _device,
-            self._address,
-            max_attempts=1,
-            ble_device_callback=lambda: _device,
-        )
+        try:
+            self._client = await establish_connection(
+                _pinned_client_class(self._source_hint) if self._source_hint else BleakClient,
+                _device,
+                self._address,
+                max_attempts=1,
+                ble_device_callback=lambda: _device,
+            )
+        except Exception:
+            self.open_failed = True
+            raise
         connect_time = time.monotonic() - connect_started
         self._connected = True
         self._rx_ready = None
@@ -479,21 +492,23 @@ class ShellyBluTrvBleClient:
             _LOGGER.debug("Disconnecting from %s via %s", self._address, self._proxy_source())
             # Keep the caller's device and proxy locks until the backend closes,
             # even if a command deadline expires during GATT discovery cleanup.
-            closing = asyncio.create_task(self._close_connection(self._client))
-            try:
-                await asyncio.shield(closing)
-            except asyncio.CancelledError:
-                await closing
-                raise
-            finally:
-                self._connected = False
-                self._client = None
-                self._connected_source = None
+            with self.disconnect_timer():
+                closing = asyncio.create_task(self._close_connection(self._client))
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    await closing
+                    raise
+                finally:
+                    self._connected = False
+                    self._client = None
+                    self._connected_source = None
 
     async def _close_connection(self, client: BleakClient) -> None:
         try:
             await asyncio.wait_for(client.disconnect(), timeout=10.0)
-        except Exception:
+        except Exception as err:
+            self.disconnect_error = type(err).__name__
             _LOGGER.debug("Error during disconnect from %s", self._address, exc_info=True)
 
     async def _subscribe_rx(self, ready: asyncio.Event) -> None:

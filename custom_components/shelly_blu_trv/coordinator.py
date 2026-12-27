@@ -7,9 +7,12 @@ import errno
 import logging
 import math
 import time
-from collections.abc import Awaitable
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
+from time import monotonic
 from typing import Any
 
 import voluptuous as vol
@@ -21,6 +24,7 @@ from bleak_retry_connector import (
     BleakNotFoundError,
     BleakOutOfConnectionSlotsError,
 )
+from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_ble_device_from_address,
@@ -59,9 +63,10 @@ TARGET_TIMEOUT = 60.0
 TARGET_ATTEMPTS = 4
 MAX_RETRIES = 2
 RETRY_DELAY = 10  # seconds between retries
+EARLY_POLL_RETRY = True  # False retains passive measurements with the fixed delay.
 DEVICE_STARTUP_TIMEOUT = 300
 
-# How long to wait for a per-proxy semaphore slot for user-initiated commands.
+# How long to wait for a per-proxy slot for user-initiated commands.
 # Polls wait indefinitely (see below) because skipping a poll resets the base
 # class timer and delays the next attempt by a full POLL_INTERVAL.  Commands
 # fail after CMD_LOCK_TIMEOUT to avoid hanging the HA UI indefinitely.
@@ -73,13 +78,8 @@ AUTH_RETRY_INTERVAL = 1800  # 30 minutes
 # Allow an earlier retry on the first failure after setup or a working link.
 SHORT_AUTH_RETRY_INTERVAL = 300  # 5 minutes
 
-# Per-proxy semaphore pool – serialises BLE connections through the same
-# BT proxy while letting TRVs on different proxies connect in parallel.
-# PROXY_SLOTS=1: all 3 TRVs share one proxy; allowing 2 concurrent
-# connections caused proxy overload (20 s timeouts, cascading retries).
-# 3 polls × ~3 s each = ~9 s total, well within the 5-min poll interval.
-PROXY_SLOTS = 1
-
+# One connection per proxy. Two simultaneous connections through one ESP32
+# caused 20 s timeouts and cascading retries. Separate proxies are independent.
 # Minimum gap between releasing a proxy slot and the next connection through
 # that proxy.  Back-to-back connections (e.g. automations firing setTarget +
 # ext temp for every TRV at :00) left the ESP32 still tearing down the previous
@@ -88,31 +88,133 @@ PROXY_SLOTS = 1
 PROXY_COOLDOWN = 3.0  # seconds
 
 
-class _ProxySemaphore(asyncio.Semaphore):
-    """Semaphore that enforces PROXY_COOLDOWN between consecutive holders."""
+class _Attempt:
+    """One anonymous timing record. Stages are sequential, including cleanup."""
 
-    def __init__(self, value: int) -> None:
-        super().__init__(value)
-        self._released_at: float = 0
+    def __init__(self, operation: str, attempt: int) -> None:
+        self.started = self.since = monotonic()
+        self.stage = "prepare"
+        self.source: str | None = None  # Routing only, never included in diagnostics.
+        self.used_slot = False
+        self.deadline_at: float | None = None
+        self.ms: dict[str, int] = {}
+        self.data: dict[str, Any] = {
+            "operation": operation, "attempt": attempt, "ms": self.ms,
+        }
 
-    async def acquire(self) -> bool:
-        await super().acquire()
+    def start(self, stage: str) -> None:
+        now = monotonic()
+        self.ms[self.stage] = self.ms.get(self.stage, 0) + round((now - self.since) * 1000)
+        self.stage = stage
+        self.since = now
+
+    @contextmanager
+    def disconnecting(self) -> Iterator[None]:
+        """Charge internal teardown to disconnect, retaining the failing RPC stage."""
+        previous = self.stage
+        self.start("disconnect")
         try:
-            wait = self._released_at + PROXY_COOLDOWN - time.monotonic()
+            yield
+        except BaseException as err:
+            self.failed(err)
+            raise
+        finally:
+            self.start(previous)
+
+    def failed(self, err: BaseException) -> None:
+        # Keep the original failure even if the following disconnect also fails.
+        if "failed_stage" in self.data:
+            return
+        self.data["failed_stage"] = self.stage
+        self.data["error"] = type(err).__name__
+        if isinstance(err, asyncio.CancelledError):
+            result = "cancelled"
+        elif isinstance(err, RpcRejectedError):
+            result = "rejected"
+        elif isinstance(err, Exception) and _is_auth_error(err):
+            result = "authentication"
+        elif self.data.get("write_attempted") and self.stage in ("response", "verify"):
+            result = "write_unconfirmed"
+        else:
+            result = "failed"
+        self.data["result"] = result
+
+
+class _ProxyQueue:
+    """A single proxy slot. A target can pass polls once, then FIFO wins."""
+
+    def __init__(self) -> None:
+        self._changed = asyncio.Condition()
+        self._waiting: deque[_Attempt] = deque()
+        self._busy = False
+        self._oldest_next = False
+        self._released_at = 0.0
+
+    def locked(self) -> bool:
+        return self._busy
+
+    def _next(self) -> _Attempt:
+        oldest = self._waiting[0]
+        if not self._oldest_next:
+            for job in self._waiting:
+                if job.data["operation"] == "target":
+                    return job
+                if job.data["operation"] != "poll":
+                    break  # Never pass another write, startup probe or reconnect.
+        return oldest
+
+    @asynccontextmanager
+    async def slot(self, job: _Attempt, obsolete: Callable[[], bool]) -> AsyncIterator[bool]:
+        """Return to the caller for re-evaluation if a queued job becomes obsolete."""
+        job.start("proxy_wait")
+        async with self._changed:
+            self._waiting.append(job)
+            try:
+                await self._changed.wait_for(
+                    lambda: (not self._busy and self._next() is job) or obsolete()
+                )
+                acquired = not obsolete()
+                bypassed = self._waiting[0] is not job
+            finally:
+                self._waiting.remove(job)
+                self._changed.notify_all()
+            if acquired:
+                self._busy = True
+        if not acquired:
+            yield False
+            return
+        try:
+            job.start("cooldown")
+            wait = self._released_at + PROXY_COOLDOWN - monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
-        except BaseException:
-            super().release()
-            raise
-        return True
+            yield True
+        finally:
+            async with self._changed:
+                # A cancelled or superseded waiter never spent a turn on the radio.
+                if job.used_slot:
+                    self._oldest_next = bypassed
+                    self._released_at = monotonic()
+                self._busy = False
+                self._changed.notify_all()
 
-    def release(self) -> None:
-        self._released_at = time.monotonic()
-        super().release()
+
+_proxy_queues: dict[str, _ProxyQueue] = {}
+_fallback_queue = _ProxyQueue()  # conservative when proxy is unknown
 
 
-_proxy_semaphores: dict[str, _ProxySemaphore] = {}
-_fallback_semaphore = _ProxySemaphore(1)  # conservative when proxy is unknown
+@dataclass(eq=False)
+class _PollRetry:
+    """Listen only after an opening failure, even while the old link is closing."""
+
+    source: str | None = None
+    after: float = 0
+    deadline: float = 0
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    packets: int = 0
+    missing_raw: int = 0
+    callbacks: int = 0
+    changed_ms: int | None = None
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -133,25 +235,34 @@ async def _shielded(coro: Any) -> Any:
     return await asyncio.shield(_start_task(coro))
 
 
-async def _wait_for_retry(wake: asyncio.Event | None) -> None:
-    """Wait outside the device and proxy locks until woken or ready to retry."""
-    if wake is None:
-        await asyncio.sleep(RETRY_DELAY)
-        return
+async def _wait_for_retry(job: _Attempt, wake: asyncio.Event | None) -> None:
+    """Wait outside both locks. Keep this interval separate from the attempt."""
+    before = monotonic()
+    reason = "cancelled"
     try:
-        async with asyncio.timeout(RETRY_DELAY):
-            await wake.wait()
+        if wake is None:
+            await asyncio.sleep(RETRY_DELAY)
+        else:
+            async with asyncio.timeout(RETRY_DELAY):
+                await wake.wait()
+        reason = "signal" if wake is not None else "timer"
     except TimeoutError:
-        pass
+        reason = "timer"
+    finally:
+        job.data["retry"] = {
+            "wait_ms": round((monotonic() - before) * 1000),
+            "reason": reason,
+        }
+        _LOGGER.debug("BLE command retry %s", job.data["retry"])
 
 
-def _get_proxy_semaphore(proxy_source: str | None) -> _ProxySemaphore:
-    """Return the semaphore for *proxy_source*, creating it on first use."""
+def _get_proxy_queue(proxy_source: str | None) -> _ProxyQueue:
+    """Return the queue for *proxy_source*, creating it on first use."""
     if proxy_source is None:
-        return _fallback_semaphore
-    if proxy_source not in _proxy_semaphores:
-        _proxy_semaphores[proxy_source] = _ProxySemaphore(PROXY_SLOTS)
-    return _proxy_semaphores[proxy_source]
+        return _fallback_queue
+    if proxy_source not in _proxy_queues:
+        _proxy_queues[proxy_source] = _ProxyQueue()
+    return _proxy_queues[proxy_source]
 
 
 # Sentinel returned by async_rpc_command when all retries are exhausted.
@@ -246,6 +357,7 @@ class _TargetRequest:
 
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     verified: bool = False
+    attempt: _Attempt | None = None
 
 
 class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
@@ -306,10 +418,141 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         # blocking polls from firing before the probe has had a chance to run.
         # Set back to False in async_startup_probe() finally block.
         self._poll_timer_unsub: callback | None = None  # cancels the fallback timer
+        self._last_packet: dict[str, tuple[float, bytes]] = {}
+        self._poll_retries: set[_PollRetry] = set()
+        self._stopped = False
         self._target_request = _TargetRequest()
         self._pending_settings: dict[str, asyncio.Event] = {}
         # (target, task) of the SetTarget currently in flight, for coalescing
         self._set_target_inflight: tuple[float, asyncio.Task[bool]] | None = None
+
+    @contextmanager
+    def _attempt(self, operation: str, number: int = 1) -> Iterator[_Attempt]:
+        job = _Attempt(operation, number)
+        try:
+            yield job
+        except BaseException as err:
+            job.failed(err)
+            raise
+        finally:
+            job.data.setdefault("result", "ok")
+            job.start("done")
+            job.data["total_ms"] = round((job.since - job.started) * 1000)
+            if job.deadline_at is not None:
+                # This time is already part of total_ms and the corresponding stages.
+                job.data["after_deadline_ms"] = round((job.since - job.deadline_at) * 1000)
+            self._client.ble_attempts.append(job.data)
+            _LOGGER.debug("BLE attempt %s", job.data)
+
+    @asynccontextmanager
+    async def _slot(
+        self, job: _Attempt, retry: _PollRetry | None = None, *,
+        skip_if: Callable[[], bool] | None = None,
+    ) -> AsyncIterator[bool]:
+        """Yield under the device lock, with a proxy slot only if still needed."""
+
+        def obsolete() -> bool:
+            # A different operation may have confirmed this target while both
+            # were queued. Recheck under the device lock before reporting success.
+            # A busy valve alone must not send an older write to the back.
+            return self._resolve_proxy_source() != job.source or (
+                skip_if is not None and not self._device_lock.locked() and skip_if()
+            )
+
+        while True:
+            job.start("device_wait")
+            async with self._device_lock:
+                if skip_if is not None and skip_if():
+                    yield False
+                    return
+                job.source = self._resolve_proxy_source()
+            if retry and retry.wake.is_set() and job.source != retry.source and not self._stopped:
+                # The route changed after a packet woke this poll, while queued.
+                # The new proxy cannot use the old proxy's early wakeup.
+                job.start("retry_wait")
+                retry.wake.clear()
+                self._poll_retries.add(retry)
+                try:
+                    async with asyncio.timeout(retry.deadline - monotonic()):
+                        await retry.wake.wait()
+                except TimeoutError:
+                    pass
+                continue
+            async with _get_proxy_queue(job.source).slot(job, obsolete) as acquired:
+                # The route and device can also change during the cooldown.
+                if not acquired or self._device_lock.locked():
+                    continue
+                async with self._device_lock:
+                    if self._resolve_proxy_source() != job.source:
+                        continue
+                    job.start("prepare")
+                    yield skip_if is None or not skip_if()
+                    return
+
+    @asynccontextmanager
+    async def _connection(
+        self, job: _Attempt, retry: _PollRetry | None = None
+    ) -> AsyncIterator[None]:
+        source = job.source
+        self._refresh_ble_device(source)
+        job.used_slot = True
+        job.start("connect")
+        self._client.disconnect_timer = job.disconnecting
+        try:
+            try:
+                if job.data["operation"] == "startup":
+                    await asyncio.wait_for(self._client.connect(), timeout=25.0)
+                else:
+                    await self._client.connect()
+            except Exception as err:
+                if (
+                    retry is not None and source and self._client.open_failed
+                    and _is_transient(err) and not _is_auth_error(err)
+                ):
+                    retry.source = source
+                    retry.after = monotonic()
+                    self._poll_retries.add(retry)
+                raise
+            job.start("response")
+            yield
+        except BaseException as err:
+            job.failed(err)
+            raise
+        finally:
+            self._client.disconnect_timer = nullcontext
+            job.start("disconnect")
+            await self._client.disconnect()
+            if self._client.disconnect_error:
+                job.data["disconnect_error"] = self._client.disconnect_error
+            job.start("finish")
+
+    @callback
+    def _async_raw_advertisement(self, info: BluetoothServiceInfoBleak) -> None:
+        """Observe individual frames. Merged HA fields and RSSI are not payloads."""
+        source = info.source
+        if (
+            info.address != self.address or not source
+            or (self._preferred_proxy and source != self._preferred_proxy)
+            or not info.device or not isinstance(info.device.details, dict)
+            or info.device.details.get("source") != source
+        ):
+            return
+        previous = self._last_packet.get(source)
+        if previous is not None and info.time <= previous[0]:
+            return
+        raw = getattr(info, "raw", None)
+        if raw:
+            self._last_packet[source] = (info.time, bytes(raw))
+        for retry in self._poll_retries:
+            if source != retry.source or info.time <= retry.after:
+                continue
+            retry.packets += 1
+            if not raw:
+                retry.missing_raw += 1
+            elif previous is not None and previous[1] != raw and retry.changed_ms is None:
+                retry.changed_ms = round((info.time - retry.after) * 1000)
+                if EARLY_POLL_RETRY:
+                    retry.wake.set()
 
     @property
     def client(self) -> ShellyBluTrvBleClient:
@@ -320,6 +563,11 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
     def async_start(self) -> callback:
         """Start the coordinator and register the fallback poll timer."""
         cancel_super = super().async_start()
+        register = getattr(bluetooth, "async_register_advertisement_callback", None)
+        cancel_raw = (
+            register(self.hass, self._async_raw_advertisement, self.address)
+            if register else None
+        )
 
         @callback
         def _timer_poll(_now: Any) -> None:
@@ -344,6 +592,14 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         @callback
         def _cancel_all() -> None:
+            if self._stopped:
+                return
+            self._stopped = True
+            if cancel_raw:
+                cancel_raw()
+            self._last_packet.clear()
+            for retry in self._poll_retries:
+                retry.wake.set()
             # No delayed setting from the old entry may run after a reload.
             self._target_request.wake.set()
             self._target_request = _TargetRequest()
@@ -586,6 +842,32 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 return config, None
             return config or {}, {}
 
+    async def _wait_for_poll_retry(self, job: _Attempt, retry: _PollRetry) -> None:
+        """A changed frame may shorten one delay, only on the failed route."""
+        before = monotonic()
+        retry.deadline = before + RETRY_DELAY
+        reason = "cancelled"
+        try:
+            async with asyncio.timeout(RETRY_DELAY):
+                await retry.wake.wait()
+                if not self._stopped and self._resolve_proxy_source() != retry.source:
+                    # Keep the original deadline when the selected route changed.
+                    retry.wake.clear()
+                    await retry.wake.wait()
+                reason = "unload" if self._stopped else "advertisement"
+        except TimeoutError:
+            reason = "timer"
+        finally:
+            job.data["retry"] = {
+                "wait_ms": round((monotonic() - before) * 1000),
+                "changed_ms": retry.changed_ms,
+                "packets": retry.packets,
+                "missing_raw": retry.missing_raw,
+                "callbacks": retry.callbacks,
+                "reason": reason,
+            }
+            _LOGGER.debug("BLE poll retry %s", job.data["retry"])
+
     async def _async_update_impl(
         self,
         service_info: BluetoothServiceInfoBleak | None,
@@ -607,78 +889,44 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         # --- Status poll (TRV.GetStatus) ---
         last_error = None
+        retry = _PollRetry()
         for attempt in range(1, MAX_RETRIES + 1):
-            # Always refresh the BLE device reference before each attempt.
-            # When a preferred proxy is set, service_info.device is intentionally
-            # not applied (it may be from the wrong proxy), so _refresh_ble_device
-            # is the only place the correct proxy device gets set.
-            # _refresh_ble_device raises ConnectionError when the current device
-            # reference points at the wrong proxy — skip the attempt in that case
-            # rather than waste time on a connection that will fail auth.
+            if self._stopped or self._auth_paused():
+                return
             try:
-                self._refresh_ble_device()
-            except ConnectionError as err:
-                last_error = err
-                _LOGGER.debug(
-                    "Poll attempt %d/%d skipped for %s: %s",
-                    attempt,
-                    MAX_RETRIES,
-                    self.device_name,
-                    err,
-                )
-            else:
-                # Wait indefinitely for the per-proxy semaphore.  Skipping a poll
-                # (returning early) resets the base class poll timer, which would
-                # delay the next attempt by a full POLL_INTERVAL – causing the
-                # valve position to stay empty.  Waiting is safe: the disconnect
-                # timeout in shelly_ble.py bounds the worst-case lock hold time.
-                async with self._device_lock:
-                    if self._auth_paused():
-                        _LOGGER.debug(
-                            "Skipping poll for %s: auth failure %.0f min ago, retrying after %d min "
-                            "(press Reconnect Bluetooth while bLE is flashing to retry now)",
-                            self.device_name,
-                            (time.time() - self._auth_failed_at) / 60,
-                            self._auth_retry_interval // 60,
-                        )
-                        return
-
-                    try:
-                        async with _get_proxy_semaphore(self._resolve_proxy_source()):
-                            try:
-                                await self._client.connect()
-                                status = await self._client.async_get_status()
-                                self._apply_status(status)
-                                now = self.state.last_rpc_poll
-                                self._auth_failed_at = 0
-                                needs_config = (
-                                    self.state.status.min_valve_position is None
-                                    or now - self._last_config_poll >= CONFIG_POLL_INTERVAL
-                                )
-                                if needs_config:
-                                    config, device_info = await self._read_metadata()
-                                await self._sync_schedule(status.schedule_rev)
-                            finally:
-                                await self._client.disconnect()
-
-                        break  # Status poll succeeded
-                    except RpcRejectedError as err:
-                        _LOGGER.warning("Status request rejected by %s: %s", self.device_name, err)
-                        return
-                    except Exception as err:
-                        last_error = err
-                        _LOGGER.debug(
-                            "Poll attempt %d/%d failed for %s: %s",
-                            attempt,
-                            MAX_RETRIES,
-                            self.device_name,
-                            err,
-                        )
-                        if not self._retry_transport_error(err):
+                with self._attempt("poll", attempt) as job:
+                    async with self._slot(job, retry):
+                        if self._stopped or self._auth_paused():
+                            job.data["result"] = "skipped"
                             return
-
-            if attempt < MAX_RETRIES:
-                await asyncio.sleep(RETRY_DELAY)
+                        async with self._connection(
+                            job, retry if attempt < MAX_RETRIES else None
+                        ):
+                            status = await self._client.async_get_status()
+                            job.start("supplementary")
+                            self._apply_status(status)
+                            now = self.state.last_rpc_poll
+                            self._auth_failed_at = 0
+                            needs_config = (
+                                self.state.status.min_valve_position is None
+                                or now - self._last_config_poll >= CONFIG_POLL_INTERVAL
+                            )
+                            if needs_config:
+                                config, device_info = await self._read_metadata()
+                            await self._sync_schedule(status.schedule_rev)
+                break
+            except RpcRejectedError as err:
+                _LOGGER.warning("Status request rejected by %s: %s", self.device_name, err)
+                return
+            except Exception as err:
+                last_error = err
+                if not self._retry_transport_error(err):
+                    return
+                if attempt < MAX_RETRIES and not self._stopped:
+                    self._poll_retries.add(retry)
+                    await self._wait_for_poll_retry(job, retry)
+            finally:
+                self._poll_retries.discard(retry)
         else:
             _LOGGER.warning(
                 "Failed to poll %s after %d attempts: %s",
@@ -688,6 +936,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             )
             return
 
+        if self._stopped:
+            return
         if needs_config:
             # Retry only the missing reads, outside both locks on a fresh link.
             if config is None:
@@ -769,6 +1019,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 self.ble_device = device
                 self._client.set_ble_device(device, rssi=service_info.rssi)
                 self._target_request.wake.set()
+                for retry in self._poll_retries:
+                    if retry.source == service_info.source and service_info.time > retry.after:
+                        retry.callbacks += 1
 
         # Parse BTHome advertisement data
         bthome = parse_bthome_advertisement(
@@ -891,24 +1144,23 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
     async def _async_reconnect_impl(self) -> None:
         """Keep the authentication pause in effect until status is confirmed."""
-        async with self._device_lock:
-            try:
-                self._refresh_ble_device()
-                async with _get_proxy_semaphore(self._resolve_proxy_source()):
-                    try:
-                        await self._client.connect()
+        try:
+            with self._attempt("reconnect") as job:
+                async with self._slot(job):
+                    if self._stopped:
+                        job.data["result"] = "skipped"
+                        return
+                    async with self._connection(job):
                         status = await self._client.async_get_status()
                         self._apply_status(status)
                         self._auth_failed_at = 0
-                    finally:
-                        await self._client.disconnect()
-            except Exception as err:
-                self._retry_transport_error(err)
-                raise HomeAssistantError(
-                    f"Could not read {self.device_name} over Bluetooth. Check the proxy "
-                    "and press Reconnect Bluetooth while bLE is flashing on the valve."
-                ) from err
-            self.async_update_listeners()
+        except Exception as err:
+            self._retry_transport_error(err)
+            raise HomeAssistantError(
+                f"Could not read {self.device_name} over Bluetooth. Check the proxy "
+                "and press Reconnect Bluetooth while bLE is flashing on the valve."
+            ) from err
+        self.async_update_listeners()
 
     async def _async_startup_probe_impl(self) -> None:
         """Attempt a single BLE connection immediately after setup.
@@ -933,64 +1185,23 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self._probe_in_progress = True
         _LOGGER.debug("Startup probe: attempting connection to %s", self.device_name)
         try:
-            # Acquire the per-proxy semaphore so simultaneous startup probes from
-            # multiple TRVs on the same proxy don't overwhelm the ESP32 BLE stack.
-            # _probe_in_progress suppresses advertisement-triggered polls while we
-            # hold _device_lock, so there is no deadlock risk.
-            proxy_source = self._resolve_proxy_source()
-            semaphore = _get_proxy_semaphore(proxy_source)
-            try:
-                async with self._device_lock, semaphore:
-                    # _refresh_ble_device() sets the source hint and updates
-                    # the BLE device reference to the preferred proxy.  It
-                    # raises ConnectionError if no valid device is available,
-                    # which is caught below.  connect() then enforces the
-                    # source-hint guard before calling establish_connection,
-                    # preventing bleak-retry-connector from falling back to
-                    # the wrong proxy (e.g. tempsensor-wz).
-                    self._refresh_ble_device()
-                    # Hard timeout on connect: bleak-retry-connector retries
-                    # aggressively for fast failures (TERMINATE_PEER_USER)
-                    # and can spend 80+ seconds on 9 internal attempts, blowing
-                    # past the TRV's 30-second pairing window.  25 s gives one
-                    # real connection attempt with GATT discovery headroom.
-                    await asyncio.wait_for(self._client.connect(), timeout=25.0)
-                    try:
-                        # A GATT write is required to trigger BLE bonding.
-                        # A bare connect+disconnect only does service
-                        # discovery, which works without authentication and
-                        # never triggers the pairing handshake.  The TRV's
-                        # 30-second pairing window waits for a secured write.
-                        # Sys.SetTime is the call Shelly documents for the
-                        # pairing flow and also syncs the TRV clock as a
-                        # useful side effect.
-                        await asyncio.wait_for(
-                            self._client.async_set_time(), timeout=10.0
-                        )
+            with self._attempt("startup") as job:
+                async with self._slot(job):
+                    if self._stopped:
+                        job.data["result"] = "skipped"
+                        return
+                    async with self._connection(job):
+                        # A real GATT write is necessary to trigger bonding.
+                        await asyncio.wait_for(self._client.async_set_time(), timeout=10.0)
                         self._auth_failed_at = 0
-                        _LOGGER.debug(
-                            "Startup probe RPC succeeded for %s — bonding confirmed",
-                            self.device_name,
-                        )
-                    except Exception as rpc_err:
-                        # A failed startup RPC does not prove a lost bond.
-                        # Let the normal status poll try again.
-                        _LOGGER.debug(
-                            "Startup probe RPC failed for %s: %s",
-                            self.device_name,
-                            rpc_err,
-                        )
-                    finally:
-                        await self._client.disconnect()
-            except ConnectionError as err:
-                _LOGGER.debug("Startup probe skipped for %s: %s", self.device_name, err)
-            except Exception as err:
-                _LOGGER.debug("Startup probe failed for %s: %s", self.device_name, err)
+        except Exception as err:
+            # One failed probe does not establish that a bond was lost.
+            _LOGGER.debug("Startup probe failed for %s: %s", self.device_name, err)
         finally:
             self._probe_in_progress = False
 
     def _resolve_proxy_source(self) -> str | None:
-        """Return the BT proxy source string used for semaphore selection.
+        """Return the BT proxy source string used for queue selection.
 
         Uses the preferred proxy when configured.  Falls back to whichever
         scanner currently sees the device so that TRVs without a preferred
@@ -1004,76 +1215,47 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             return sd.scanner.source
         return None
 
-    def _refresh_ble_device(self) -> None:
-        """Fetch a fresh BLE device reference from HA's bluetooth stack and
-        update the BLE client's proxy source hint for log messages.
-
-        If a preferred proxy is configured, use it exclusively — never fall
-        back to a different proxy.  TRVs are BLE-bonded to a specific proxy
-        hardware; connecting through any other proxy will fail authentication.
-        If the preferred proxy has not seen a recent advertisement, keep the
-        existing device reference so the next connection attempt still targets
-        the correct proxy rather than silently switching to the wrong one.
-        """
-        # Always keep the proxy source hint in sync so BLE log messages show
-        # which proxy is being used for this attempt.
-        self._client.set_source_hint(self._resolve_proxy_source())
-
-        if self._preferred_proxy:
-            for sd in async_scanner_devices_by_address(
+    def _refresh_ble_device(self, source: str | None) -> None:
+        """Use the device from the scanner whose queue we actually acquired."""
+        self._client.set_source_hint(source)
+        if source is None:
+            fresh = async_ble_device_from_address(
                 self.hass, self._client.address, connectable=True
-            ):
-                if sd.scanner.source != self._preferred_proxy:
-                    continue
-                # Also verify the BLEDevice itself points at the right proxy.
-                # HA may supply a merged/cached BLEDevice whose details["source"]
-                # differs from the scanner source — using it would route through
-                # the wrong proxy and fail auth.
-                device_source = sd.ble_device.details.get("source") if sd.ble_device else None
-                if device_source != self._preferred_proxy:
-                    _LOGGER.debug(
-                        "Skipping sd from %s: ble_device.details['source']=%s (merged/stale)",
-                        sd.scanner.source,
-                        device_source,
-                    )
-                    continue
-                self.ble_device = sd.ble_device
-                self._client.set_ble_device(sd.ble_device)
-                return
-            # Preferred proxy has no recent advertisement for this device.
-            # Only attempt a connection if the current device reference already
-            # points at the correct proxy; raise ConnectionError otherwise.
-            # A merged device (source=None) from async_ble_device_from_address
-            # lacks the ESPHome routing details needed to reach the correct proxy,
-            # so treating it the same as a wrong-proxy device is the safest option.
-            current_source = self._client.ble_device_source
-            if current_source is None or current_source != self._preferred_proxy:
-                raise ConnectionError(
-                    f"Preferred proxy {self._preferred_proxy} has no recent "
-                    f"advertisement for {self.device_name} and current device "
-                    f"reference is from {current_source} — skipping attempt to "
-                    f"avoid wrong-proxy connection"
-                )
-            else:
-                _LOGGER.debug(
-                    "Preferred proxy %s has no recent advertisement for %s "
-                    "— keeping existing device reference",
-                    self._preferred_proxy,
-                    self.device_name,
-                )
+            )
+            if fresh:
+                self.ble_device = fresh
+                self._client.set_ble_device(fresh)
             return
 
-        fresh = async_ble_device_from_address(
+        # In Auto mode HA's combined history may still point to the old route.
+        # Apply the same source check to both automatic and pinned routes.
+        for sd in async_scanner_devices_by_address(
             self.hass, self._client.address, connectable=True
-        )
-        if fresh:
-            self.ble_device = fresh
-            self._client.set_ble_device(fresh)
+        ):
+            if sd.scanner.source != source:
+                continue
+            device = sd.ble_device
+            if device and device.details.get("source") == source:
+                self.ble_device = device
+                self._client.set_ble_device(device)
+                return
+        # A previous reference on the same proxy is still usable during a scan gap.
+        if self._client.ble_device_source != source:
+            raise ConnectionError(
+                f"No matching device for {self.device_name} on proxy {source}"
+            )
 
     def _record_confirmed_target(self, target_c: float) -> None:
         """Remember a target value reported by the TRV itself."""
         self._confirmed_target = target_c
         self._confirmed_target_at = time.time()
+
+    def _target_is_current(self, target_c: float) -> bool:
+        return (
+            self._confirmed_target is not None
+            and abs(self._confirmed_target - target_c) < 0.1
+            and time.time() - self._confirmed_target_at < TARGET_CONFIRM_MAX_AGE
+        )
 
     async def _read_target(self) -> float | None:
         status = await self._client.async_get_status()
@@ -1097,6 +1279,11 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             self._target_request = _TargetRequest()
         # disconnect() has its own timeout. Leave both locks with the worker
         # until teardown finishes, even if the BLE deadline expires first.
+        if request.attempt is not None:
+            stage = request.attempt.stage
+            request.attempt.deadline_at = monotonic()
+            request.attempt.data["deadline_stage"] = "retry_wait" if stage == "done" else stage
+            request.attempt.data["verified_at_deadline"] = request.verified
         if request.verified:
             return True
         worker.cancel()
@@ -1107,56 +1294,62 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self, target_c: float, verify_delay: float, request: _TargetRequest
     ) -> bool:
         uncertain = False
+
+        def confirmed() -> bool:
+            # A lost write reply requires a fresh read even if the cache matches.
+            return not uncertain and self._target_is_current(target_c)
+
+        def skip_target() -> bool:
+            return request is not self._target_request or confirmed() or self._auth_paused()
+
         for attempt in range(TARGET_ATTEMPTS):
-            if request is not self._target_request:
+            if self._stopped or request is not self._target_request:
                 return False
             try:
-                async with self._device_lock:
-                    if request is not self._target_request:
-                        return False
-                    if (
-                        not uncertain
-                        and self._confirmed_target is not None
-                        and abs(self._confirmed_target - target_c) < 0.1
-                        and time.time() - self._confirmed_target_at < TARGET_CONFIRM_MAX_AGE
-                    ):
-                        return True
-                    if self._auth_paused():
-                        return False
-                    self._refresh_ble_device()
-                    async with _get_proxy_semaphore(self._resolve_proxy_source()):
-                        if request is not self._target_request:
-                            return False
-                        try:
-                            await self._client.connect()
-                            if request is not self._target_request:
-                                return False
-                            if uncertain:
-                                # A missing reply does not imply a failed write.
-                                actual = await self._read_target()
-                                if actual is None:
+                with self._attempt("target", attempt + 1) as job:
+                    request.attempt = job
+                    async with self._slot(job, skip_if=skip_target) as needed:
+                        if not needed:
+                            ok = request is self._target_request and confirmed()
+                            job.data["result"] = "already_confirmed" if ok else "skipped"
+                            return ok
+                        async with self._connection(job):
+                            try:
+                                if request is not self._target_request:
+                                    job.data["result"] = "superseded"
                                     return False
-                                if abs(actual - target_c) < 0.1:
+                                if uncertain:
+                                    job.start("read_before_retry")
+                                    actual = await self._read_target()
+                                    if actual is None:
+                                        job.data["result"] = "unknown"
+                                        return False
+                                    if abs(actual - target_c) < 0.1:
+                                        request.verified = True
+                                        return True
+                                    if request is not self._target_request:
+                                        job.data["result"] = "superseded"
+                                        return False
+                                    job.start("response")
+                                self._confirmed_target = None
+                                uncertain = True
+                                job.data["write_attempted"] = True
+                                await self._client.async_rpc_call(
+                                    "TRV.SetTarget", {"id": 0, "target_C": target_c}
+                                )
+                                job.start("verify_delay")
+                                await asyncio.sleep(verify_delay)
+                                job.start("verify")
+                                actual = await self._read_target()
+                                uncertain = actual is None
+                                if actual is not None and abs(actual - target_c) < 0.1:
                                     request.verified = True
                                     return True
-                                if request is not self._target_request:
-                                    return False
-                            self._confirmed_target = None
-                            uncertain = True
-                            await self._client.async_rpc_call(
-                                "TRV.SetTarget", {"id": 0, "target_C": target_c}
-                            )
-                            await asyncio.sleep(verify_delay)
-                            actual = await self._read_target()
-                            uncertain = actual is None
-                            if actual is not None and abs(actual - target_c) < 0.1:
-                                request.verified = True
-                                return True
-                        finally:
-                            # A report during the write may predate its application.
-                            if uncertain:
-                                self._confirmed_target = None
-                            await self._client.disconnect()
+                                job.data["result"] = "unknown" if uncertain else "mismatch"
+                            finally:
+                                # Reports during a write may predate its application.
+                                if uncertain:
+                                    self._confirmed_target = None
             except Exception as err:
                 _LOGGER.warning(
                     "SetTarget attempt %d for %s failed: %r", attempt + 1, self.device_name, err
@@ -1166,7 +1359,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
             if attempt + 1 < TARGET_ATTEMPTS and request is self._target_request:
                 request.wake.clear()
-                await _wait_for_retry(request.wake)
+                await _wait_for_retry(job, request.wake)
         return False
 
     async def async_set_external_temperature(self, temp_c: float) -> bool:
@@ -1249,68 +1442,51 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
     ) -> Any:
         """Execute an RPC command with retries (connect, send, disconnect).
 
-        Uses a per-proxy semaphore (PROXY_SLOTS slots) to limit concurrent
-        BLE connections through the same BT proxy while allowing TRVs on
-        different proxies to proceed in parallel.
+        Shares one connection slot per proxy with all other operations.
         Connection failures are logged but not raised for non-critical
         commands to avoid crashing the websocket API.
         """
         # A newer mode or flag command can run during the retry delay. Do not
         # replay an older setting. External temperature updates are rate-limited.
-        replay_safe = method in {
+        read_only = method in {
             "Trv.GetConfig", "Shelly.GetDeviceInfo", "TRV.GetStatus", schedule.LIST,
-            "TRV.SetExternalTemperature",
         }
+        replay_safe = read_only or method == "TRV.SetExternalTemperature"
         for attempt in range(1, MAX_RETRIES + 1):
             dispatched = False
             try:
-                async with self._device_lock:
-                    if self._auth_paused():
-                        _LOGGER.warning(
-                            "Cannot execute RPC %s for %s: "
-                            "auth failure %.0f min ago, retrying after %d min "
-                            "(press Reconnect Bluetooth while bLE is flashing to retry now)",
-                            method,
-                            self.device_name,
-                            (time.time() - self._auth_failed_at) / 60,
-                            self._auth_retry_interval // 60,
-                        )
-                        return COMMAND_FAILED
-
-                    if superseded and superseded.is_set():
-                        return COMMAND_FAILED
-                    self._refresh_ble_device()
-                    proxy_sem = _get_proxy_semaphore(self._resolve_proxy_source())
-                    try:
-                        await asyncio.wait_for(proxy_sem.acquire(), timeout=CMD_LOCK_TIMEOUT)
-                    except TimeoutError:
-                        _LOGGER.warning("BLE proxy busy for %s", self.device_name)
-                        return COMMAND_FAILED
-                    try:
-                        if superseded and superseded.is_set():
-                            return COMMAND_FAILED
-                        await self._client.connect()
-                        if superseded and superseded.is_set():
-                            return COMMAND_FAILED
-                        dispatched = True
-                        result = await self._client.async_rpc_call(method, params)
-                        if self.state.status.schedule_rev is not None:
-                            if method == schedule.LIST:
-                                self._cache_schedule(result)
-                                self.async_update_listeners()
-                            elif method in schedule.WRITES:
-                                await self._read_schedule()
-                                self.async_update_listeners()
-                        return result
-                    finally:
-                        try:
-                            await self._client.disconnect()
-                        finally:
-                            proxy_sem.release()
+                if self._stopped or self._auth_paused() or (superseded and superseded.is_set()):
+                    return COMMAND_FAILED
+                with self._attempt("command", attempt) as job:
+                    async with asyncio.timeout(CMD_LOCK_TIMEOUT) as limit:
+                        async with self._slot(job):
+                            limit.reschedule(None)
+                            if self._stopped or self._auth_paused() or (superseded and superseded.is_set()):
+                                job.data["result"] = "skipped"
+                                return COMMAND_FAILED
+                            async with self._connection(job):
+                                if self._stopped or (superseded and superseded.is_set()):
+                                    job.data["result"] = "superseded"
+                                    return COMMAND_FAILED
+                                dispatched = True
+                                if not read_only:
+                                    job.data["write_attempted"] = True
+                                result = await self._client.async_rpc_call(method, params)
+                                job.start("supplementary")
+                                if self.state.status.schedule_rev is not None:
+                                    if method == schedule.LIST:
+                                        self._cache_schedule(result)
+                                        self.async_update_listeners()
+                                    elif method in schedule.WRITES:
+                                        await self._read_schedule()
+                                        self.async_update_listeners()
+                                return result
             except Exception as err:
                 _LOGGER.warning(
                     "RPC %s attempt %d for %s failed: %r", method, attempt, self.device_name, err
                 )
+                if isinstance(err, TimeoutError) and limit.expired():
+                    return COMMAND_FAILED
                 transient = self._retry_transport_error(err)
                 if dispatched and method in schedule.WRITES and not isinstance(err, RpcRejectedError):
                     self.schedule_rules = None
@@ -1319,7 +1495,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                 if not transient or (dispatched and not replay_safe):
                     return COMMAND_FAILED
             if attempt < MAX_RETRIES:
-                await _wait_for_retry(superseded)
+                await _wait_for_retry(job, superseded)
                 if superseded and superseded.is_set():
                     return COMMAND_FAILED
         return COMMAND_FAILED

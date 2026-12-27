@@ -14,6 +14,9 @@ from .coordinator import ShellyBluTrvCoordinator
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
-    """Return the first pairing failure in the most recent failed series."""
+    """Return the first pairing failure and bounded anonymous attempt timings."""
     coordinator: ShellyBluTrvCoordinator = hass.data[DOMAIN][entry.entry_id]
-    return {"first_pair_failure": coordinator.client.first_pair_failure}
+    return {
+        "first_pair_failure": coordinator.client.first_pair_failure,
+        "ble_attempts": list(coordinator.client.ble_attempts),
+    }
