@@ -1,4 +1,15 @@
 {
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opcje Shelly BLU TRV",
+        "description": "Ostatni udany odczyt stanu głowicy **{name}**\n\n{last_status_read}",
+        "data": {
+          "preferred_proxy": "Preferowane proxy Bluetooth"
+        }
+      }
+    }
+  },
   "entity": {
     "sensor": {
       "last_status_read": {

@@ -27,6 +27,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
 )
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_DEVICE_ADDRESS,
@@ -292,9 +293,18 @@ class ShellyBluTrvOptionsFlow(OptionsFlow):
             proxy_options[source] = f"{name} ({source})"
 
         current = self._config_entry.options.get(CONF_PREFERRED_PROXY) or _PROXY_AUTO
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+        last_read = "—"
+        if coordinator and (timestamp := coordinator.state.last_rpc_poll):
+            local = dt_util.as_local(dt_util.utc_from_timestamp(timestamp))
+            last_read = local.strftime("%Y-%m-%d %H:%M:%S %Z")
 
         return self.async_show_form(
             step_id="init",
+            description_placeholders={
+                "name": self._config_entry.title,
+                "last_status_read": last_read,
+            },
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_PREFERRED_PROXY, default=current): vol.In(

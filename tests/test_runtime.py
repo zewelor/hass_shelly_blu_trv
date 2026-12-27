@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import _load_services_file
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM
 from voluptuous import Invalid
 
@@ -87,16 +88,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await hass.async_block_till_done()
         entry = result["result"]
         self.assertEqual(entry.state, config_entries.ConfigEntryState.LOADED)
-        coordinator = hass.data[trv.DOMAIN][entry.entry_id]
+        self.hass = hass
+        self.entry = entry
+        self.coordinator = self.mock_radio()
+        (climate,) = hass.states.async_all("climate")
+        self.valve = climate.entity_id
+
+    def mock_radio(self):
+        coordinator = self.hass.data[trv.DOMAIN][self.entry.entry_id]
         coordinator._refresh_ble_device = Mock()
         coordinator._resolve_proxy_source = Mock(return_value=None)
         coordinator.client.connect = AsyncMock()
         coordinator.client.disconnect = AsyncMock()
-        self.hass = hass
-        self.entry = entry
-        self.coordinator = coordinator
-        (climate,) = hass.states.async_all("climate")
-        self.valve = climate.entity_id
+        return coordinator
 
     async def test_setup_poll_and_unload(self):
         hass, entry, coordinator = self.hass, self.entry, self.coordinator
@@ -118,15 +122,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         coordinator.client.async_get_device_info = AsyncMock(
             return_value={"fw_id": "1.5.2"}
         )
-        with patch("custom_components.shelly_blu_trv.coordinator.time") as clock:
-            clock.time.return_value = 1735689600
-            await coordinator._async_update(None)
+        await coordinator._async_update(None)
         await hass.async_block_till_done()
         (climate,) = hass.states.async_all("climate")
         self.assertEqual(climate.attributes["temperature"], 20)
         self.assertEqual(climate.attributes["current_temperature"], 19)
         last_read = "sensor.office_last_successful_status_read"
-        self.assertEqual(hass.states.get(last_read).state, "2025-01-01T00:00:00+00:00")
+        self.assertIsNone(hass.states.get(last_read))
         self.assertEqual(hass.states.get(firmware.entity_id).state, "off")
         self.session.get.assert_called_once()
         self.assertTrue(await hass.config_entries.async_unload(entry.entry_id))
@@ -136,11 +138,48 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         reloaded = hass.states.get(firmware.entity_id)
         self.assertEqual(reloaded.attributes["installed_version"], "1.5.2")
         self.assertEqual(reloaded.state, "off")
-        self.assertEqual(hass.states.get(last_read).state, "unknown")
+        self.assertIsNone(hass.states.get(last_read))
+
+    async def test_options_show_last_read_without_enabling_the_sensor_or_polling(self):
+        hass, coordinator = self.hass, self.coordinator
+        hall = await self.add_hall_valve()
+        self.addCleanup(dt_util.set_default_time_zone, dt_util.get_default_time_zone())
+        await hass.config.async_set_time_zone("Europe/Warsaw")
+        options = hass.config_entries.options
+
+        async def open_options(entry):
+            form = await options.async_init(entry.entry_id)
+            self.assertEqual(form["data_schema"]({}), {cf.CONF_PREFERRED_PROXY: ""})
+            options.async_abort(form["flow_id"])
+            return form["description_placeholders"]
+
+        self.assertEqual(
+            await open_options(self.entry), {"name": "Office", "last_status_read": "—"}
+        )
+        coordinator.client.connect.assert_not_awaited()
+        coordinator.client.async_get_status = AsyncMock(
+            return_value=ShellyBluTrvStatus(pos=25)
+        )
+        with patch("custom_components.shelly_blu_trv.coordinator.time") as clock:
+            clock.time.return_value = 1735689600
+            await coordinator.async_reconnect()
+
+        self.assertEqual(
+            await open_options(self.entry),
+            {"name": "Office", "last_status_read": "2025-01-01 01:00:00 CET"},
+        )
+        self.assertEqual(
+            await open_options(hall), {"name": "Hall", "last_status_read": "—"}
+        )
+        coordinator.client.connect.assert_awaited_once()
+        coordinator.client.async_get_status.assert_awaited_once()
+        self.assertIsNone(hass.states.get("sensor.office_last_successful_status_read"))
+        self.assertTrue(await hass.config_entries.async_unload(self.entry.entry_id))
+        self.assertEqual((await open_options(self.entry))["last_status_read"], "—")
 
     async def test_last_status_read_is_diagnostic_and_specific_to_each_valve(self):
-        hass, coordinator = self.hass, self.coordinator
-        await self.add_hall_valve()
+        hass = self.hass
+        hall_entry = await self.add_hall_valve()
         registry = er.async_get(hass)
         office = "sensor.office_last_successful_status_read"
         hall = "sensor.hall_last_successful_status_read"
@@ -148,14 +187,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(entity)
         self.assertEqual(entity.entity_category, EntityCategory.DIAGNOSTIC)
         self.assertEqual(entity.device_id, registry.async_get(self.valve).device_id)
+        for sensor, entry in ((office, self.entry), (hall, hall_entry)):
+            self.assertEqual(
+                registry.async_get(sensor).disabled_by,
+                er.RegistryEntryDisabler.INTEGRATION,
+            )
+            self.assertIsNone(hass.states.get(sensor))
+            registry.async_update_entity(sensor, disabled_by=None)
+            self.assertTrue(await hass.config_entries.async_reload(entry.entry_id))
+        await hass.async_block_till_done()
+        coordinator = self.mock_radio()
         self.assertEqual(
             hass.states.get(office).attributes["device_class"], "timestamp"
         )
         self.assertEqual(hass.states.get(office).state, "unknown")
 
+        status = ShellyBluTrvStatus(pos=25)
         coordinator.client.async_get_status = AsyncMock(
-            side_effect=[ShellyBluTrvStatus(pos=25), RpcRejectedError("busy")]
+            side_effect=[status, RpcRejectedError("busy"), status]
         )
+        coordinator.client.async_get_config = AsyncMock(return_value={})
+        coordinator.client.async_get_device_info = AsyncMock(return_value={})
         with patch("custom_components.shelly_blu_trv.coordinator.time") as clock:
             clock.time.return_value = 1735689600
             await coordinator.async_reconnect()
@@ -178,6 +230,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.async_poll_status()
             self.assertEqual(coordinator.client.async_get_status.await_count, 2)
             self.assertEqual(hass.states.get(office).state, "2025-01-01T00:00:00+00:00")
+
+            # A normal poll advances the timestamp even if the valve didn't move.
+            await coordinator._async_update(None)
+            self.assertEqual(hass.states.get(office).state, "2025-01-01T00:01:00+00:00")
+            self.assertEqual(hass.states.get(hall).state, "unknown")
+
+        self.assertTrue(await hass.config_entries.async_reload(self.entry.entry_id))
+        await hass.async_block_till_done()
+        self.assertEqual(hass.states.get(office).state, "unknown")
 
     async def test_reconnect_button_reads_status_during_pause_without_writes(self):
         hass, coordinator = self.hass, self.coordinator

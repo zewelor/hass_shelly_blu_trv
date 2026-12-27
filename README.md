@@ -63,10 +63,13 @@ The [automated tests](tests/test_runtime.py) simulate Bluetooth.
 
 ## Troubleshooting
 
-Temperature broadcasts can still arrive when commands fail. On the valve’s
-device page, check **Diagnostic → Last successful status read**. This timestamp
-changes only when the valve answers a status request. It starts as **Unknown**
-after a restart or reload. Use **Refresh status** to request a fresh reading.
+Temperature broadcasts can still arrive when commands fail. Open the valve’s
+options to see its last successful status read in Home Assistant’s time zone.
+A dash means no successful read since startup or reload. Use **Refresh status**
+on the device page, then reopen options to see the result.
+
+For automations, enable the **Last successful status read** sensor. It’s disabled
+by default for new valves to avoid frequent history entries. Existing settings stay unchanged.
 
 If Bluetooth authentication fails, check the selected proxy. To retry during
 the pause, put the valve in [pairing mode](#pairing) and press **Reconnect Bluetooth**

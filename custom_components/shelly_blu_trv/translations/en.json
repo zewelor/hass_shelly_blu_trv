@@ -39,7 +39,7 @@
     "step": {
       "init": {
         "title": "Shelly BLU TRV Options",
-        "description": "Configure options for this Shelly BLU TRV device.",
+        "description": "Last successful status read for **{name}**\n\n{last_status_read}",
         "data": {
           "preferred_proxy": "Preferred Bluetooth proxy"
         }

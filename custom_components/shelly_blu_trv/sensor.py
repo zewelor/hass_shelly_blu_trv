@@ -91,6 +91,7 @@ SENSOR_DESCRIPTIONS: list[ShellyBluTrvSensorDescription] = [
         translation_key="last_status_read",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         value_fn=lambda state: (
             datetime.fromtimestamp(state.last_rpc_poll, UTC)
             if state.last_rpc_poll
