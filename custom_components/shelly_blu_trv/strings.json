@@ -59,6 +59,9 @@
       },
       "valve_position": {
         "name": "Valve position"
+      },
+      "last_status_read": {
+        "name": "Last successful status read"
       }
     },
     "binary_sensor": {

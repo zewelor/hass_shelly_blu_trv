@@ -1,0 +1,9 @@
+{
+  "entity": {
+    "sensor": {
+      "last_status_read": {
+        "name": "Ostatni udany odczyt stanu"
+      }
+    }
+  }
+}

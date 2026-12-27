@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-import logging
+from datetime import UTC, datetime
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -34,7 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 class ShellyBluTrvSensorDescription(SensorEntityDescription):
     """Sensor entity description for Shelly BLU TRV."""
 
-    value_fn: Callable[[ShellyBluTrvState], float | int | str | None]
+    value_fn: Callable[[ShellyBluTrvState], float | int | str | datetime | None]
 
 
 SENSOR_DESCRIPTIONS: list[ShellyBluTrvSensorDescription] = [
@@ -84,6 +85,17 @@ SENSOR_DESCRIPTIONS: list[ShellyBluTrvSensorDescription] = [
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
         value_fn=lambda state: state.status.pos,
+    ),
+    ShellyBluTrvSensorDescription(
+        key="last_status_read",
+        translation_key="last_status_read",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda state: (
+            datetime.fromtimestamp(state.last_rpc_poll, UTC)
+            if state.last_rpc_poll
+            else None
+        ),
     ),
     ShellyBluTrvSensorDescription(
         key="rssi",
