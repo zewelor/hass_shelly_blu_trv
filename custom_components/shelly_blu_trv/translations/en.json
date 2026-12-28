@@ -18,7 +18,7 @@
       },
       "pair": {
         "title": "Pair with Shelly BLU TRV",
-        "description": "Choose the Bluetooth proxy for **{name}** ({address}). If this TRV is already paired with that proxy, submit directly. Otherwise activate bLE pairing on the TRV and submit while bLE is flashing.",
+        "description": "Choose a Bluetooth proxy for **{name}** ({address}). If the valve is already paired with that proxy, continue setup. Otherwise, press the button on the valve once without holding it. Confirm setup while `bLE` flashes.",
         "data": {
           "preferred_proxy": "Preferred Bluetooth proxy"
         }
@@ -33,7 +33,8 @@
     },
     "abort": {
       "already_configured": "This device is already configured."
-    }
+    },
+    "flow_title": "{name}"
   },
   "options": {
     "step": {
@@ -112,7 +113,140 @@
       },
       "silent_mode": {
         "name": "Silent mode"
+      },
+      "schedule_rule": {
+        "name": "Schedule {rule_id} · {when} · {target}"
       }
+    }
+  },
+  "selector": {
+    "preferred_proxy": {
+      "options": {
+        "auto": "Auto (best available)"
+      }
+    }
+  },
+  "services": {
+    "list_schedule_rules": {
+      "name": "List schedule rules",
+      "description": "Return the schedule revision and rules stored on one valve.",
+      "fields": {
+        "valve": {
+          "name": "Valve",
+          "description": "Select the climate entity for the Shelly BLU TRV."
+        }
+      }
+    },
+    "add_schedule_rule": {
+      "name": "Add schedule rule",
+      "description": "Set either a temperature or a valve position. Returns the new rule ID when requested.",
+      "fields": {
+        "valve": {
+          "name": "Valve",
+          "description": "Select the climate entity for the Shelly BLU TRV."
+        },
+        "timespec": {
+          "name": "Shelly cron expression",
+          "description": "Enter seconds, minutes, hours, day of month, month and day of week. Omit leading zeros."
+        },
+        "target_c": {
+          "name": "Target temperature",
+          "description": "Temperature to maintain when the rule runs."
+        },
+        "pos": {
+          "name": "Valve position",
+          "description": "How far to open the valve, as a percentage."
+        },
+        "enable": {
+          "name": "Enabled",
+          "description": "Turn off to pause the rule without deleting it."
+        }
+      }
+    },
+    "update_schedule_rule": {
+      "name": "Update schedule rule",
+      "description": "Change at least one field. Specify at most one of temperature and position.",
+      "fields": {
+        "valve": {
+          "name": "Valve",
+          "description": "Select the climate entity for the Shelly BLU TRV."
+        },
+        "rule_id": {
+          "name": "Rule ID",
+          "description": "Use the ID returned when listing or adding rules."
+        },
+        "timespec": {
+          "name": "Shelly cron expression",
+          "description": "Enter seconds, minutes, hours, day of month, month and day of week. Omit leading zeros."
+        },
+        "target_c": {
+          "name": "Target temperature",
+          "description": "Temperature to maintain when the rule runs."
+        },
+        "pos": {
+          "name": "Valve position",
+          "description": "How far to open the valve, as a percentage."
+        },
+        "enable": {
+          "name": "Enabled",
+          "description": "Turn off to pause the rule without deleting it."
+        }
+      }
+    },
+    "remove_schedule_rule": {
+      "name": "Remove schedule rule",
+      "description": "Delete one rule from the valve.",
+      "fields": {
+        "valve": {
+          "name": "Valve",
+          "description": "Select the climate entity for the Shelly BLU TRV."
+        },
+        "rule_id": {
+          "name": "Rule ID",
+          "description": "Use the ID returned when listing or adding rules."
+        }
+      }
+    }
+  },
+  "issues": {
+    "pairing_failed": {
+      "title": "Bluetooth authentication failed for {name}",
+      "description": "Home Assistant could not establish a secure Bluetooth connection to **{name}** ({address}). Automatic retries are paused for {minutes} min.\n\nCheck that the selected Bluetooth proxy is online and in range. To retry during the pause, press the button on the valve once without holding it. While `bLE` flashes, press **Reconnect Bluetooth** once on the device page in Home Assistant."
+    }
+  },
+  "exceptions": {
+    "device_unavailable": {
+      "message": "Could not find Shelly BLU TRV {name} ({address}). Make sure a Bluetooth proxy is in range."
+    },
+    "invalid_entity": {
+      "message": "Select a Shelly BLU TRV climate entity."
+    },
+    "command_failed": {
+      "message": "{method} failed."
+    },
+    "invalid_response": {
+      "message": "Invalid schedule response from {method}. Run list_schedule_rules to retrieve the rules again."
+    },
+    "schedule_unconfirmed": {
+      "message": "{method} not confirmed. Run list_schedule_rules before retrying."
+    },
+    "schedule_unavailable": {
+      "message": "Schedule unavailable. Run list_schedule_rules."
+    },
+    "target_unconfirmed": {
+      "message": "Could not verify target temperature {temperature} °C."
+    },
+    "authentication_failed": {
+      "message": "Bluetooth authentication failed for {name}. Try again in {minutes} min."
+    },
+    "refresh_failed": {
+      "message": "Could not refresh status for {name}. Check the Bluetooth proxy and use Reconnect Bluetooth if authentication is paused."
+    },
+    "reconnect_failed": {
+      "message": "Could not read {name} over Bluetooth. Check the proxy and press Reconnect Bluetooth while bLE is flashing on the valve."
+    },
+    "invalid_firmware": {
+      "message": "Unrecognized Shelly BLU TRV firmware version."
     }
   }
 }

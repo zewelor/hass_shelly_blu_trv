@@ -6,7 +6,11 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
-from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.components.button import (
+    ButtonDeviceClass,
+    ButtonEntity,
+    ButtonEntityDescription,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -50,34 +54,31 @@ BUTTON_DESCRIPTIONS: list[ShellyBluTrvButtonDescription] = [
     ShellyBluTrvButtonDescription(
         key="calibrate",
         translation_key="calibrate",
-        icon="mdi:tune-vertical",
         entity_category=EntityCategory.CONFIG,
         press_fn=_calibrate,
     ),
     ShellyBluTrvButtonDescription(
         key="sync_time",
         translation_key="sync_time",
-        icon="mdi:clock-sync",
         entity_category=EntityCategory.CONFIG,
         press_fn=_sync_time,
     ),
     ShellyBluTrvButtonDescription(
         key="identify",
         translation_key="identify",
-        icon="mdi:eye",
+        device_class=ButtonDeviceClass.IDENTIFY,
+        entity_category=EntityCategory.DIAGNOSTIC,
         press_fn=_identify,
     ),
     ShellyBluTrvButtonDescription(
         key="poll_status",
         translation_key="poll_status",
-        icon="mdi:refresh",
         entity_category=EntityCategory.DIAGNOSTIC,
         press_fn=_poll_status,
     ),
     ShellyBluTrvButtonDescription(
         key="reconnect",
         translation_key="reconnect",
-        icon="mdi:bluetooth-connect",
         entity_category=EntityCategory.DIAGNOSTIC,
         press_fn=_reconnect,
     ),

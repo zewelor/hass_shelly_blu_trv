@@ -1,4 +1,41 @@
 {
+  "config": {
+    "step": {
+      "user": {
+        "title": "Shelly BLU TRV",
+        "description": "Wybierz wykrytą głowicę lub wpisz jej adres MAC Bluetooth.",
+        "data": {
+          "address": "Urządzenie lub adres MAC",
+          "name": "Nazwa urządzenia (opcjonalnie)"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Wykryto głowicę Shelly BLU TRV",
+        "description": "Wykryto głowicę **{name}** ({address}).",
+        "data": {
+          "name": "Nazwa urządzenia"
+        }
+      },
+      "pair": {
+        "title": "Parowanie głowicy Shelly BLU TRV",
+        "description": "Wybierz proxy Bluetooth dla głowicy **{name}** ({address}). Jeśli głowica jest już sparowana z tym proxy, kontynuuj konfigurację. W przeciwnym razie naciśnij raz przycisk na głowicy, bez przytrzymywania. Zatwierdź konfigurację, gdy na wyświetlaczu miga `bLE`.",
+        "data": {
+          "preferred_proxy": "Preferowane proxy Bluetooth"
+        }
+      }
+    },
+    "error": {
+      "invalid_address": "Wpisz prawidłowy adres MAC Bluetooth, np. 02:00:00:00:AB:CD.",
+      "unsupported_device": "Wybrane urządzenie nie zgłosiło się jako głowica Shelly BLU TRV.",
+      "device_not_found": "Nie znaleziono urządzenia. Sprawdź, czy proxy Bluetooth jest w zasięgu głowicy.",
+      "cannot_connect": "Nie udało się połączyć z głowicą. Sprawdź, czy jest w trybie parowania, i spróbuj ponownie.",
+      "timeout": "Upłynął limit czasu połączenia. Sprawdź, czy głowica jest w trybie parowania i w zasięgu proxy Bluetooth."
+    },
+    "abort": {
+      "already_configured": "To urządzenie jest już skonfigurowane."
+    },
+    "flow_title": "{name}"
+  },
   "options": {
     "step": {
       "init": {
@@ -12,9 +49,204 @@
   },
   "entity": {
     "sensor": {
+      "current_temperature": {
+        "name": "Aktualna temperatura"
+      },
+      "target_temperature": {
+        "name": "Temperatura zadana"
+      },
+      "external_temperature": {
+        "name": "Temperatura z czujnika zewnętrznego"
+      },
+      "valve_position": {
+        "name": "Położenie zaworu"
+      },
       "last_status_read": {
         "name": "Ostatni udany odczyt stanu"
       }
+    },
+    "binary_sensor": {
+      "battery_low": {
+        "name": "Niski poziom baterii"
+      },
+      "not_calibrated": {
+        "name": "Brak kalibracji"
+      },
+      "not_mounted": {
+        "name": "Głowica niezamontowana"
+      },
+      "boost_active": {
+        "name": "Szybkie nagrzewanie aktywne"
+      },
+      "override_active": {
+        "name": "Tymczasowa zmiana ustawień aktywna"
+      }
+    },
+    "button": {
+      "calibrate": {
+        "name": "Skalibruj"
+      },
+      "sync_time": {
+        "name": "Synchronizuj czas"
+      },
+      "identify": {
+        "name": "Zidentyfikuj"
+      },
+      "poll_status": {
+        "name": "Odśwież stan"
+      },
+      "reconnect": {
+        "name": "Połącz ponownie przez Bluetooth"
+      }
+    },
+    "number": {
+      "external_temperature": {
+        "name": "Temperatura z czujnika zewnętrznego"
+      },
+      "min_valve_position": {
+        "name": "Minimalne otwarcie zaworu"
+      }
+    },
+    "switch": {
+      "floor_heating": {
+        "name": "Tryb ogrzewania podłogowego"
+      },
+      "silent_mode": {
+        "name": "Tryb cichy"
+      },
+      "schedule_rule": {
+        "name": "Harmonogram {rule_id} · {when} · {target}"
+      }
+    }
+  },
+  "selector": {
+    "preferred_proxy": {
+      "options": {
+        "auto": "Automatycznie (najlepsze dostępne proxy)"
+      }
+    }
+  },
+  "services": {
+    "list_schedule_rules": {
+      "name": "Pobierz reguły harmonogramu",
+      "description": "Zwraca numer wersji harmonogramu i reguły zapisane w głowicy.",
+      "fields": {
+        "valve": {
+          "name": "Głowica",
+          "description": "Wybierz encję klimatu głowicy Shelly BLU TRV."
+        }
+      }
+    },
+    "add_schedule_rule": {
+      "name": "Dodaj regułę harmonogramu",
+      "description": "Ustaw temperaturę albo położenie zaworu. Jeśli poprosisz o odpowiedź, otrzymasz identyfikator nowej reguły.",
+      "fields": {
+        "valve": {
+          "name": "Głowica",
+          "description": "Wybierz encję klimatu głowicy Shelly BLU TRV."
+        },
+        "timespec": {
+          "name": "Wyrażenie cron Shelly",
+          "description": "Podaj sekundy, minuty, godziny, dzień miesiąca, miesiąc i dzień tygodnia. Pomiń zera wiodące."
+        },
+        "target_c": {
+          "name": "Temperatura zadana",
+          "description": "Temperatura, którą ma utrzymywać głowica po uruchomieniu reguły."
+        },
+        "pos": {
+          "name": "Położenie zaworu",
+          "description": "Stopień otwarcia zaworu w procentach."
+        },
+        "enable": {
+          "name": "Reguła włączona",
+          "description": "Wyłącz regułę, aby ją wstrzymać bez usuwania."
+        }
+      }
+    },
+    "update_schedule_rule": {
+      "name": "Zmień regułę harmonogramu",
+      "description": "Zmień co najmniej jedno pole. Nie ustawiaj jednocześnie temperatury i położenia zaworu.",
+      "fields": {
+        "valve": {
+          "name": "Głowica",
+          "description": "Wybierz encję klimatu głowicy Shelly BLU TRV."
+        },
+        "rule_id": {
+          "name": "Identyfikator reguły",
+          "description": "Użyj identyfikatora zwróconego przy pobieraniu lub dodawaniu reguł."
+        },
+        "timespec": {
+          "name": "Wyrażenie cron Shelly",
+          "description": "Podaj sekundy, minuty, godziny, dzień miesiąca, miesiąc i dzień tygodnia. Pomiń zera wiodące."
+        },
+        "target_c": {
+          "name": "Temperatura zadana",
+          "description": "Temperatura, którą ma utrzymywać głowica po uruchomieniu reguły."
+        },
+        "pos": {
+          "name": "Położenie zaworu",
+          "description": "Stopień otwarcia zaworu w procentach."
+        },
+        "enable": {
+          "name": "Reguła włączona",
+          "description": "Wyłącz regułę, aby ją wstrzymać bez usuwania."
+        }
+      }
+    },
+    "remove_schedule_rule": {
+      "name": "Usuń regułę harmonogramu",
+      "description": "Usuwa jedną regułę z harmonogramu głowicy.",
+      "fields": {
+        "valve": {
+          "name": "Głowica",
+          "description": "Wybierz encję klimatu głowicy Shelly BLU TRV."
+        },
+        "rule_id": {
+          "name": "Identyfikator reguły",
+          "description": "Użyj identyfikatora zwróconego przy pobieraniu lub dodawaniu reguł."
+        }
+      }
+    }
+  },
+  "issues": {
+    "pairing_failed": {
+      "title": "Nie udało się uwierzytelnić głowicy {name} przez Bluetooth",
+      "description": "Home Assistant nie mógł nawiązać bezpiecznego połączenia Bluetooth z głowicą **{name}** ({address}). Automatyczne próby połączenia zostały wstrzymane na {minutes} min.\n\nSprawdź, czy wybrane proxy Bluetooth jest dostępne i w zasięgu głowicy. Aby spróbować ponownie w trakcie przerwy, naciśnij raz przycisk na głowicy, bez przytrzymywania. Gdy na wyświetlaczu miga `bLE`, naciśnij raz **Połącz ponownie przez Bluetooth** na stronie urządzenia w Home Assistant."
+    }
+  },
+  "exceptions": {
+    "device_unavailable": {
+      "message": "Nie znaleziono głowicy Shelly BLU TRV {name} ({address}). Sprawdź, czy proxy Bluetooth jest w zasięgu głowicy."
+    },
+    "invalid_entity": {
+      "message": "Wybierz encję klimatu głowicy Shelly BLU TRV."
+    },
+    "command_failed": {
+      "message": "Nie udało się wykonać polecenia {method}."
+    },
+    "invalid_response": {
+      "message": "Nieprawidłowa odpowiedź na polecenie {method}. Aby ponownie pobrać reguły harmonogramu, uruchom akcję list_schedule_rules."
+    },
+    "schedule_unconfirmed": {
+      "message": "Głowica nie potwierdziła wykonania polecenia {method}. Przed ponowną próbą uruchom akcję list_schedule_rules."
+    },
+    "schedule_unavailable": {
+      "message": "Harmonogram jest niedostępny. Uruchom akcję list_schedule_rules."
+    },
+    "target_unconfirmed": {
+      "message": "Nie udało się potwierdzić temperatury zadanej {temperature} °C."
+    },
+    "authentication_failed": {
+      "message": "Nie udało się uwierzytelnić głowicy {name} przez Bluetooth. Spróbuj ponownie za {minutes} min."
+    },
+    "refresh_failed": {
+      "message": "Nie udało się odświeżyć stanu głowicy {name}. Sprawdź proxy Bluetooth. Jeśli próby uwierzytelnienia zostały wstrzymane, wybierz Połącz ponownie przez Bluetooth."
+    },
+    "reconnect_failed": {
+      "message": "Nie udało się odczytać stanu głowicy {name} przez Bluetooth. Sprawdź proxy i wybierz Połącz ponownie przez Bluetooth, gdy na wyświetlaczu głowicy miga bLE."
+    },
+    "invalid_firmware": {
+      "message": "Nie rozpoznano wersji oprogramowania układowego głowicy Shelly BLU TRV."
     }
   }
 }

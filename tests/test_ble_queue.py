@@ -25,6 +25,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch.object(co, "_proxy_queues", {}))
         self.enterContext(patch.object(co, "PROXY_COOLDOWN", 0))
+        self.enterContext(patch.object(co.ir, "IssueRegistryStore"))
         self.hass = Mock(data={})
         self.opens = []
         self.a, self.b, self.c, self.d = [self.valve(label) for label in "ABCD"]
@@ -171,8 +172,9 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.b._record_confirmed_target(20)
         try:
             self.assertTrue(await self.b.async_set_target_verified(20, 0))
-            with self.assertRaisesRegex(co.HomeAssistantError, "authentication"):
+            with self.assertRaises(co.HomeAssistantError) as caught:
                 await asyncio.wait_for(self.b.async_set_target_verified(21, 0), 0.2)
+            self.assertEqual(caught.exception.translation_key, "authentication_failed")
         finally:
             release.set()
             await first

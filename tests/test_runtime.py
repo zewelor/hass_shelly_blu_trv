@@ -14,7 +14,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.service import _load_services_file
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM
 from voluptuous import Invalid
@@ -98,8 +100,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         (climate,) = hass.states.async_all("climate")
         self.valve = climate.entity_id
 
-    def mock_radio(self):
-        coordinator = self.entry.runtime_data
+    def mock_radio(self, entry=None):
+        coordinator = (entry or self.entry).runtime_data
         coordinator._refresh_ble_device = Mock()
         coordinator._resolve_proxy_source = Mock(return_value=None)
         coordinator.client.connect = AsyncMock()
@@ -200,6 +202,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await hass.config_entries.async_unload(self.entry.entry_id))
         self.assertEqual((await open_options(self.entry))["last_status_read"], "—")
 
+    async def test_missing_valve_reports_which_device_will_be_retried(self):
+        entry = self.entry
+        with patch.object(trv, "async_ble_device_from_address", return_value=None):
+            await self.hass.config_entries.async_reload(entry.entry_id)
+        self.assertEqual(entry.state, config_entries.ConfigEntryState.SETUP_RETRY)
+        self.assertEqual(entry.error_reason_translation_key, "device_unavailable")
+        self.assertEqual(
+            entry.error_reason_translation_placeholders,
+            {"name": "Office", "address": entry.data[trv.CONF_DEVICE_ADDRESS]},
+        )
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        self.assertEqual(entry.state, config_entries.ConfigEntryState.LOADED)
+
     async def test_unloaded_diagnostics_have_no_bluetooth_history(self):
         self.assertTrue(await self.hass.config_entries.async_unload(self.entry.entry_id))
         self.assertEqual(
@@ -249,6 +264,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNot(selected, self.coordinator)
             self.assertIs(selected.ble_device, device)
             self.assertIs(await save(proxy), selected)
+            cf.async_scanner_devices_by_address.return_value = []
+            offline = await options.async_init(self.entry.entry_id)
+            self.assertEqual(offline["data_schema"]({}), {cf.CONF_PREFERRED_PROXY: proxy})
+            await options.async_configure(offline["flow_id"], {})
+            await self.hass.async_block_till_done()
+            self.assertIs(self.entry.runtime_data, selected)
             probe.assert_awaited_once()
             automatic = await save("")
             self.assertIsNot(automatic, selected)
@@ -344,8 +365,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator.client.async_get_status = AsyncMock(
             side_effect=RpcRejectedError("busy")
         )
-        with self.assertRaises(HomeAssistantError):
+        with self.assertRaises(HomeAssistantError) as caught:
             await self.press("poll_status")
+        error = caught.exception
+        strings = await async_get_translations(
+            self.hass, "pl", "exceptions", [trv.DOMAIN]
+        )
+        message = strings[
+            f"component.{error.translation_domain}.exceptions.{error.translation_key}.message"
+        ].format(**error.translation_placeholders)
+        self.assertIn("Office", message)
+        self.assertIn("Połącz ponownie", message)
 
     async def test_failed_poll_interrupted_by_authentication_pause(self):
         client = self.coordinator.client
@@ -648,6 +678,90 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await hass.async_block_till_done()
         return result["result"]
 
+    async def test_pairing_repairs_are_isolated_and_survive_reload(self):
+        hass = self.hass
+        hall = await self.add_hall_valve()
+        registry = ir.async_get(hass)
+
+        def issues():
+            return [
+                issue for (domain, _), issue in registry.issues.items()
+                if domain == trv.DOMAIN and issue.active
+            ]
+
+        for valve in (self.coordinator, self.mock_radio(hall)):
+            valve.client.async_get_status = AsyncMock(
+                side_effect=ConnectionError("Insufficient encryption")
+            )
+            for _ in range(3):
+                with self.assertRaises(HomeAssistantError):
+                    await valve.async_reconnect()
+        self.assertEqual(len(issues()), 2)
+        office = next(
+            i for i in issues() if i.translation_placeholders["name"] == "Office"
+        )
+        self.assertEqual(office.severity, ir.IssueSeverity.WARNING)
+        self.assertFalse(office.is_fixable)
+        self.assertEqual(office.translation_placeholders["minutes"], "30")
+        for lang in ("en", "pl"):
+            strings = await async_get_translations(hass, lang, "issues", [trv.DOMAIN])
+            description = strings[
+                f"component.{trv.DOMAIN}.issues.{office.translation_key}.description"
+            ].format(**office.translation_placeholders)
+            self.assertIn("bLE", description)
+            self.assertIn("30", description)
+            entities = await async_get_translations(hass, lang, "entity", [trv.DOMAIN])
+            self.assertIn(
+                entities[f"component.{trv.DOMAIN}.entity.button.reconnect.name"],
+                description,
+            )
+        registry.async_ignore(trv.DOMAIN, office.issue_id, True)
+        await hass.config_entries.async_reload(self.entry.entry_id)
+        reloaded = registry.async_get_issue(trv.DOMAIN, office.issue_id)
+        self.assertTrue(reloaded.dismissed_version)
+        self.mock_radio().client.async_get_status = AsyncMock(
+            side_effect=[
+                ConnectionError("Insufficient encryption"),
+                ShellyBluTrvStatus(pos=25),
+            ]
+        )
+        with self.assertRaises(HomeAssistantError):
+            await self.press("reconnect")
+        refreshed = registry.async_get_issue(trv.DOMAIN, office.issue_id)
+        self.assertTrue(refreshed.dismissed_version)
+        self.assertEqual(refreshed.translation_placeholders["minutes"], "5")
+        await self.press("reconnect")
+        (remaining,) = issues()
+        self.assertEqual(remaining.translation_placeholders["name"], "Hall")
+        await hass.config_entries.async_remove(hall.entry_id)
+        self.assertEqual(issues(), [])
+
+    async def test_schedule_name_follows_edits_and_respects_user_override(self):
+        hass = self.hass
+        self.coordinator.state.status.schedule_rev = 0
+        rule = {"rule_id": 1, "timespec": "0 30 7 * * MON", "enable": True}
+        rpc = self.coordinator.client.async_rpc_call = AsyncMock()
+
+        async def edit(target):
+            rpc.return_value = {
+                "schedule_rev": target, "rules": [{**rule, "target_C": target}]
+            }
+            await self.action("list_schedule_rules")
+            await hass.async_block_till_done()
+
+        await edit(20)
+        switch = self.entity_id("switch", "schedule-1")
+        registry = er.async_get(hass)
+        self.assertEqual(registry.async_get(switch).translation_key, "schedule_rule")
+        self.assertIn("07:30 MON", hass.states.get(switch).name)
+        await edit(21)
+        self.assertIn("21 °C", hass.states.get(switch).name)
+        registry.async_update_entity(switch, name="Breakfast")
+        await hass.async_block_till_done()
+        await edit(22)
+        self.assertIn("Breakfast", hass.states.get(switch).name)
+        self.assertIn("22 °C", registry.async_get(switch).original_name)
+
     async def test_shared_firmware_check_survives_first_valve_unload(self):
         hass = self.hass
         (first,) = hass.states.async_all("update")
@@ -688,6 +802,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             set(actions), set(self.hass.services.async_services()[trv.DOMAIN])
         )
+        for lang in ("en", "pl"):
+            strings = await async_get_translations(
+                self.hass, lang, "services", [trv.DOMAIN]
+            )
+            for name, action in actions.items():
+                prefix = f"component.{trv.DOMAIN}.services.{name}"
+                self.assertTrue(strings[f"{prefix}.name"])
+                for field in action["fields"]:
+                    self.assertTrue(strings[f"{prefix}.fields.{field}.name"])
         for action in actions.values():
             self.assertNotIn("config_entry_id", action["fields"])
             valve = action["fields"]["valve"]

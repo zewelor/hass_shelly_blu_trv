@@ -124,7 +124,9 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 or entity.platform != DOMAIN
                 or entity.config_entry_id is None
             ):
-                raise ServiceValidationError("Select a Shelly BLU TRV climate entity.")
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="invalid_entity"
+                )
             entry_id = entity.config_entry_id
         entry: ShellyBluTrvConfigEntry = async_get_config_entry(hass, DOMAIN, entry_id)
         params = {"id": 0}
@@ -139,25 +141,33 @@ def async_setup_services(hass: HomeAssistant) -> None:
         result = await entry.runtime_data.async_rpc_command(method, params)
         if call.service == _LIST:
             if result is COMMAND_FAILED:
-                raise HomeAssistantError(f"{method} failed")
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="command_failed",
+                    translation_placeholders={"method": method},
+                )
             try:
                 return schedule.LIST_RESPONSE(result)
             except vol.Invalid as err:
                 raise HomeAssistantError(
-                    f"Invalid response from {method}: {err}"
+                    translation_domain=DOMAIN,
+                    translation_key="invalid_response",
+                    translation_placeholders={"method": method},
                 ) from err
 
-        unconfirmed = (
-            f"{method} not confirmed. Run list_schedule_rules before retrying."
+        if call.service != _ADD and result is None:
+            return None
+        unconfirmed = HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="schedule_unconfirmed",
+            translation_placeholders={"method": method},
         )
         if call.service == _ADD:
             try:
                 return schedule.ADD_RESPONSE(result)
             except vol.Invalid as err:
-                raise HomeAssistantError(unconfirmed) from err
-        if result is not None:
-            raise HomeAssistantError(unconfirmed)
-        return None
+                raise unconfirmed from err
+        raise unconfirmed
 
     for name, schema in _SCHEMAS.items():
         hass.services.async_register(

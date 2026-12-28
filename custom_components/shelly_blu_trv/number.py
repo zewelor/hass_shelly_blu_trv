@@ -47,7 +47,6 @@ class ShellyBluTrvExternalTemp(ShellyBluTrvEntity, NumberEntity):
     _attr_native_max_value = 60.0
     _attr_native_step = 0.1
     _attr_mode = NumberMode.BOX
-    _attr_icon = "mdi:thermometer-probe"
 
     def __init__(self, coordinator: ShellyBluTrvCoordinator) -> None:
         """Initialize the number entity."""
@@ -90,7 +89,6 @@ class ShellyBluTrvMinValvePosition(ShellyBluTrvEntity, NumberEntity):
     _attr_native_max_value = 100
     _attr_native_step = 1
     _attr_mode = NumberMode.SLIDER
-    _attr_icon = "mdi:valve"
     _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, coordinator: ShellyBluTrvCoordinator) -> None:

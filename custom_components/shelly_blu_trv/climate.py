@@ -18,6 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     DEFAULT_BOOST_DURATION,
+    DOMAIN,
     TRV_MAX_TEMP,
     TRV_MIN_TEMP,
     TRV_TEMP_STEP,
@@ -129,7 +130,11 @@ class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):
             # A later click owns the final state and any verification error.
             return
         if not verified:
-            raise HomeAssistantError(f"Could not verify target temperature {temperature} °C")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="target_unconfirmed",
+                translation_placeholders={"temperature": str(temperature)},
+            )
 
         self.async_write_ha_state()
 

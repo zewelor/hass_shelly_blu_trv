@@ -8,10 +8,9 @@ from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
 from bleak_retry_connector import BleakConnectionError, BleakOutOfConnectionSlotsError
-from homeassistant.components import persistent_notification as pn
 from homeassistant.components.climate import HVACMode
-from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util.unit_system import METRIC_SYSTEM
 
 from custom_components.shelly_blu_trv import coordinator as co
@@ -292,6 +291,8 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             Mock(data={}), Mock(), "test", "test", config_entry=Mock(entry_id="entry")
         )
         self.c.config_entry.runtime_data = self.c
+        self.enterContext(patch.object(ir, "IssueRegistryStore"))
+        self.issues = ir.async_get(self.c.hass).issues
         self.c._refresh_ble_device = Mock()
         self.c._resolve_proxy_source = Mock(return_value=None)
         self.c.async_update_listeners = Mock()
@@ -374,7 +375,6 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.state.last_rpc_poll, 0)
 
     async def test_first_auth_failure_after_restart_recovers_without_notice(self):
-        changes = self.watch_notifications()
         self.client.async_get_status = AsyncMock(
             side_effect=[ble.BleakError("Insufficient encryption"), ble.ShellyBluTrvStatus(pos=42)]
         )
@@ -385,19 +385,18 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HomeAssistantError):
             await self.c.async_poll_status()
         self.client.connect.assert_awaited_once()
-        self.assertEqual(changes, [])
+        self.assertFalse(self.issues)
 
         self.c._auth_failed_at -= 300
         await self.c.async_poll_status()
         self.assertEqual(self.c.state.status.pos, 42)
-        self.assertEqual(changes, [])
+        self.assertFalse(self.issues)
 
     async def test_queued_requests_respect_startup_auth_pause(self):
         async def denied():
             await asyncio.sleep(0)  # Let the other requests queue behind this poll.
             raise ble.BleakError("Insufficient encryption")
 
-        changes = self.watch_notifications()
         self.client.async_get_status = AsyncMock(side_effect=denied)
         self.client.async_rpc_call = AsyncMock()
         failed, paused, result = await asyncio.gather(
@@ -410,7 +409,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(paused, HomeAssistantError)
         self.client.connect.assert_awaited_once()
         self.assertIs(result, COMMAND_FAILED)
-        self.assertEqual(changes, [])
+        self.assertFalse(self.issues)
 
     async def test_failed_probe_preserves_auth_pause(self):
         denied = ble.BleakError("Insufficient encryption")
@@ -427,8 +426,9 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.c._auth_failed_at = co.time.time()
         self.client.async_get_status = AsyncMock(side_effect=ConnectionError("link dropped"))
         self.client.async_rpc_call = AsyncMock()
-        with self.assertRaisesRegex(HomeAssistantError, "Bluetooth"):
+        with self.assertRaises(HomeAssistantError) as caught:
             await self.c.async_reconnect()
+        self.assertEqual(caught.exception.translation_key, "reconnect_failed")
         with self.assertRaises(HomeAssistantError):
             await self.c.async_poll_status()
         result = await self.c.async_rpc_command("TRV.GetStatus", {"id": 0})
@@ -439,8 +439,9 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reconnect_respects_preferred_proxy(self):
         self.c._refresh_ble_device.side_effect = ConnectionError("wrong proxy")
-        with self.assertRaisesRegex(HomeAssistantError, "proxy"):
+        with self.assertRaises(HomeAssistantError) as caught:
             await self.c.async_reconnect()
+        self.assertEqual(caught.exception.translation_placeholders, {"name": "test"})
         self.client.connect.assert_not_awaited()
 
     async def test_dropped_link_retries_the_read_without_an_auth_notice(self):
@@ -456,7 +457,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(error=error),
                 patch.object(self.c, "_auth_failed_at", 0),
-                patch.object(co, "pn_create") as create,
+                patch.object(ir, "async_create_issue") as create,
             ):
                 self.client.async_rpc_call = AsyncMock(side_effect=[error, {"pos": 0}])
                 result = await self.c.async_rpc_command("TRV.GetStatus", {"id": 0})
@@ -610,27 +611,15 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         error = ble.BleakError("error=15 description=Insufficient encryption")
         self.client._link_secured_before = True
         self.client.async_get_status = AsyncMock(side_effect=error)
-        with patch.object(co, "pn_create") as create:
-            await self.c._async_update(None)
-        message = create.call_args.args[1]
-        self.assertIn("5 min", message)
-        self.assertIn("Reconnect Bluetooth", message)
-        self.assertNotIn("259", message)
-        self.assertNotIn("factory", message.lower())
-        self.assertNotIn("required", create.call_args.kwargs["title"].lower())
-
-    def watch_notifications(self):
-        changes = []
-
-        @callback
-        def capture(change, notifications):
-            changes.append((change, notifications))
-
-        self.addCleanup(pn.async_register_callback(self.c.hass, capture))
-        return changes
+        await self.c._async_update(None)
+        (issue,) = self.issues.values()
+        self.assertEqual(issue.translation_key, "pairing_failed")
+        self.assertEqual(
+            issue.translation_placeholders,
+            {"name": "test", "address": "test", "minutes": "5"},
+        )
 
     async def test_auth_notice_clears_on_status_then_can_recur(self):
-        changes = self.watch_notifications()
         denied = ble.BleakError("Insufficient encryption")
         self.client.async_get_status = AsyncMock(
             side_effect=[denied, denied, ble.ShellyBluTrvStatus(pos=0), denied]
@@ -638,28 +627,28 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.async_get_config = AsyncMock(return_value={})
         self.client.async_get_device_info = AsyncMock(return_value={})
         await self.c._async_update(None)
-        self.assertEqual(changes, [])
+        self.assertFalse(self.issues)
         self.c._auth_failed_at -= 300
         await self.c._async_update(None)
-        self.assertEqual(changes[0][0], pn.UpdateType.ADDED)
-        notice_id, notice = next(iter(changes[0][1].items()))
-        self.assertIn("30 min", notice["message"])
+        (issue,) = self.issues.values()
+        self.assertEqual(issue.translation_placeholders["minutes"], "30")
         self.c._auth_failed_at -= co.AUTH_RETRY_INTERVAL
         await self.c._async_update(None)
         self.assertEqual(self.c.state.status.pos, 0)
-        self.assertEqual(changes[-1], (pn.UpdateType.REMOVED, {notice_id: notice}))
+        self.assertFalse(self.issues)
         await self.c._async_update(None)
-        self.assertEqual(changes[-1][0], pn.UpdateType.ADDED)
-        self.assertIn("5 min", changes[-1][1][notice_id]["message"])
+        (new_issue,) = self.issues.values()
+        self.assertEqual(new_issue.issue_id, issue.issue_id)
+        self.assertEqual(new_issue.translation_placeholders["minutes"], "5")
 
     async def test_late_status_during_unload_cannot_clear_auth_notice(self):
-        changes = self.watch_notifications()
         with (
             patch.object(co.ActiveBluetoothDataUpdateCoordinator, "async_start"),
             patch.object(co, "async_track_time_interval"),
         ):
             stop = self.c.async_start()
         self.c._notify_bond_failure()
+        (issue,) = self.issues.values()
 
         async def late_status():
             # HA runs the stop callback before removing runtime_data.
@@ -669,10 +658,9 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.async_get_status = AsyncMock(side_effect=late_status)
         await self.c.async_reconnect()
         self.client.async_get_status.assert_awaited_once()
-        self.assertEqual([event for event, _ in changes], [pn.UpdateType.ADDED])
+        self.assertEqual(list(self.issues.values()), [issue])
 
     async def test_old_coordinator_cannot_change_reloaded_entry_notice(self):
-        changes = self.watch_notifications()
         denied = ble.BleakError("Insufficient encryption")
         old = self.c
         current = co.ShellyBluTrvCoordinator(
@@ -682,11 +670,12 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         current._retry_transport_error(denied)
         current._auth_failed_at -= 300
         current._retry_transport_error(denied)
+        (issue,) = self.issues.values()
         old._apply_status(ble.ShellyBluTrvStatus(pos=0))
         old._retry_transport_error(denied)
-        self.assertEqual([event for event, _ in changes], [pn.UpdateType.ADDED])
+        self.assertEqual(list(self.issues.values()), [issue])
         current._apply_status(ble.ShellyBluTrvStatus(pos=0))
-        self.assertEqual(changes[-1][0], pn.UpdateType.REMOVED)
+        self.assertFalse(self.issues)
 
     async def test_advertisement_during_metadata_survives(self):
         async def config():
@@ -913,10 +902,10 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         climate.async_write_ha_state = Mock()
         self.client.connect.side_effect = ble.BleakError("Insufficient encryption")
         for requested in (20, 20.5):
-            with self.assertRaisesRegex(
-                HomeAssistantError, r"Bluetooth authentication.*[0-9]+ min"
-            ):
+            with self.assertRaises(HomeAssistantError) as caught:
                 await climate.async_set_temperature(temperature=requested)
+            self.assertEqual(caught.exception.translation_key, "authentication_failed")
+            self.assertEqual(caught.exception.translation_placeholders["minutes"], "5")
         self.client.connect.assert_awaited_once()
         climate.async_write_ha_state.assert_not_called()
 
@@ -935,7 +924,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         rpc.assert_awaited_once_with("TRV.SetTarget", {"id": 0, "target_C": 20})
         self.assertIsInstance(latest, HomeAssistantError)
-        self.assertIn("20", str(latest))
+        self.assertEqual(latest.translation_placeholders, {"temperature": "20"})
         self.assertIsNone(earlier)
         self.assertIsNone(duplicate)
         self.assertEqual(self.c.state.status.target_C, 19)

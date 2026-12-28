@@ -34,7 +34,6 @@ SWITCH_DESCRIPTIONS: list[ShellyBluTrvSwitchDescription] = [
     ShellyBluTrvSwitchDescription(
         key="floor_heating",
         translation_key="floor_heating",
-        icon="mdi:radiator",
         entity_category=EntityCategory.CONFIG,
         value_fn=lambda state: state.status.floor_heating,
         config_key="floor_heating",
@@ -42,7 +41,6 @@ SWITCH_DESCRIPTIONS: list[ShellyBluTrvSwitchDescription] = [
     ShellyBluTrvSwitchDescription(
         key="silent_mode",
         translation_key="silent_mode",
-        icon="mdi:volume-off",
         entity_category=EntityCategory.CONFIG,
         value_fn=lambda state: state.status.silent_mode,
         config_key="silent_mode",
@@ -96,7 +94,7 @@ async def async_setup_entry(
 class ScheduleSwitch(ShellyBluTrvEntity, SwitchEntity):
     """Enable one cached rule without polling the valve from the dashboard."""
 
-    _attr_icon = "mdi:calendar-clock"
+    _attr_translation_key = "schedule_rule"
 
     def __init__(
         self, coordinator: ShellyBluTrvCoordinator, rule_id: int, uid: str
@@ -130,7 +128,11 @@ class ScheduleSwitch(ShellyBluTrvEntity, SwitchEntity):
             when = f"{fields[2].zfill(2)}:{fields[1].zfill(2)}"
             if fields[5] != "*":
                 when += f" {fields[5]}"
-        self._attr_name = f"Schedule {self._rule_id} · {when} · {target}"
+        self._attr_translation_placeholders = {
+            "rule_id": str(self._rule_id), "when": when, "target": target
+        }
+        # Changing placeholders alone does not invalidate HA's cached name.
+        self.__dict__.pop("name", None)
 
     @property
     def available(self) -> bool:
@@ -143,14 +145,18 @@ class ScheduleSwitch(ShellyBluTrvEntity, SwitchEntity):
 
     async def _set_enabled(self, enabled: bool) -> None:
         if self.is_on is None:
-            raise HomeAssistantError("Schedule unavailable. Run list_schedule_rules.")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="schedule_unavailable"
+            )
         result = await self.coordinator.async_rpc_command(
             schedule.UPDATE,
             {"id": 0, "rule_id": self._rule_id, "rule": {"enable": enabled}},
         )
         if result is not None or self.is_on != enabled:
             raise HomeAssistantError(
-                "Schedule change not confirmed. Run list_schedule_rules before retrying."
+                translation_domain=DOMAIN,
+                translation_key="schedule_unconfirmed",
+                translation_placeholders={"method": schedule.UPDATE},
             )
 
     async def async_turn_on(self, **kwargs: Any) -> None:

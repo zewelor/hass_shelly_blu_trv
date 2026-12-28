@@ -13,13 +13,14 @@ from homeassistant.components.bluetooth import (
     async_scanner_devices_by_address,
 )
 from homeassistant.config_entries import (
+    SOURCE_BLUETOOTH,
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_ADDRESS
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import (
     SelectOptionDict,
@@ -27,6 +28,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
 )
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -44,6 +46,21 @@ from .shelly_ble import ShellyBluTrvBleClient
 _PROXY_AUTO = ""  # sentinel: let HA pick the best available proxy
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _proxy_options(hass: HomeAssistant, address: str) -> dict[str, str]:
+    """Localize the automatic choice alongside the discovered proxy names."""
+    strings = await async_get_translations(
+        hass, hass.config.language, "selector", [DOMAIN]
+    )
+    options = {
+        _PROXY_AUTO: strings[f"component.{DOMAIN}.selector.preferred_proxy.options.auto"]
+    }
+    for device in async_scanner_devices_by_address(hass, address, connectable=True):
+        source = device.scanner.source
+        name = getattr(device.scanner, "name", source)
+        options[source] = f"{name} ({source})"
+    return options
 
 
 class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -121,7 +138,14 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
             if re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address):
                 self._address = address
                 self._name = user_input.get("name", f"Shelly BLU TRV {address}")
-                await self.async_set_unique_id(address.replace(":", "").lower())
+                unique_id = address.replace(":", "").lower()
+                # HA protects a discovery as soon as the user interacts with it.
+                for flow in self._async_in_progress(
+                    match_context={"source": SOURCE_BLUETOOTH, "unique_id": unique_id}
+                ):
+                    if not flow["context"].get("dismiss_protected"):
+                        self.hass.config_entries.flow.async_abort(flow["flow_id"])
+                await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
                 return await self.async_step_pair()
             errors[CONF_ADDRESS] = "invalid_address"
@@ -129,7 +153,7 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
         options: list[SelectOptionDict] = []
         for info in async_discovered_service_info(self.hass):
             if SHELLY_MANUFACTURER_ID in (info.manufacturer_data or {}):
-                label = f"{info.name or 'Unknown'} ({info.address})"
+                label = f"{info.name} ({info.address})" if info.name else info.address
                 options.append(SelectOptionDict(value=info.address, label=label))
                 self._discovered_devices[info.address] = info
 
@@ -161,16 +185,6 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
         uses it exclusively from the first connection onward.
         """
         errors: dict[str, str] = {}
-
-        # Build proxy options list
-        proxy_options: dict[str, str] = {_PROXY_AUTO: "Auto (best available)"}
-        if self._address:
-            for sd in async_scanner_devices_by_address(
-                self.hass, self._address, connectable=True
-            ):
-                source = sd.scanner.source
-                name = getattr(sd.scanner, "name", source)
-                proxy_options[source] = f"{name} ({source})"
 
         if user_input is not None:
             selected_proxy = user_input.get(CONF_PREFERRED_PROXY, _PROXY_AUTO)
@@ -252,6 +266,7 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Error during pairing")
                 errors["base"] = "cannot_connect"
 
+        proxy_options = await _proxy_options(self.hass, self._address)
         return self.async_show_form(
             step_id="pair",
             data_schema=vol.Schema(
@@ -284,15 +299,11 @@ class ShellyBluTrvOptionsFlow(OptionsFlowWithReload):
 
         entry: ShellyBluTrvConfigEntry = self.config_entry
         address = entry.data[CONF_DEVICE_ADDRESS]
-        proxy_options: dict[str, str] = {_PROXY_AUTO: "Auto (best available)"}
-        for sd in async_scanner_devices_by_address(
-            self.hass, address, connectable=True
-        ):
-            source = sd.scanner.source
-            name = getattr(sd.scanner, "name", source)
-            proxy_options[source] = f"{name} ({source})"
+        proxy_options = await _proxy_options(self.hass, address)
 
         current = entry.options.get(CONF_PREFERRED_PROXY) or _PROXY_AUTO
+        # A pinned proxy may not have seen the valve recently.
+        proxy_options.setdefault(current, current)
         last_read = "—"
         if entry.state is ConfigEntryState.LOADED and (
             timestamp := entry.runtime_data.state.last_rpc_poll

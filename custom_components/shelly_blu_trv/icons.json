@@ -1,0 +1,64 @@
+{
+  "entity": {
+    "sensor": {
+      "valve_position": {
+        "default": "mdi:valve"
+      }
+    },
+    "binary_sensor": {
+      "boost_active": {
+        "default": "mdi:fire"
+      },
+      "override_active": {
+        "default": "mdi:thermometer-alert"
+      }
+    },
+    "button": {
+      "calibrate": {
+        "default": "mdi:tune-vertical"
+      },
+      "sync_time": {
+        "default": "mdi:calendar-clock"
+      },
+      "poll_status": {
+        "default": "mdi:refresh"
+      },
+      "reconnect": {
+        "default": "mdi:bluetooth-connect"
+      }
+    },
+    "number": {
+      "external_temperature": {
+        "default": "mdi:thermometer-probe"
+      },
+      "min_valve_position": {
+        "default": "mdi:valve"
+      }
+    },
+    "switch": {
+      "floor_heating": {
+        "default": "mdi:radiator"
+      },
+      "silent_mode": {
+        "default": "mdi:volume-off"
+      },
+      "schedule_rule": {
+        "default": "mdi:calendar-clock"
+      }
+    }
+  },
+  "services": {
+    "list_schedule_rules": {
+      "service": "mdi:calendar-search"
+    },
+    "add_schedule_rule": {
+      "service": "mdi:calendar-plus"
+    },
+    "update_schedule_rule": {
+      "service": "mdi:calendar-edit"
+    },
+    "remove_schedule_rule": {
+      "service": "mdi:calendar-remove"
+    }
+  }
+}

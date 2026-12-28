@@ -39,27 +39,25 @@ BINARY_SENSOR_DESCRIPTIONS: list[ShellyBluTrvBinarySensorDescription] = [
     ShellyBluTrvBinarySensorDescription(
         key="not_calibrated",
         translation_key="not_calibrated",
-        icon="mdi:tune-vertical",
+        device_class=BinarySensorDeviceClass.PROBLEM,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda state: state.status.not_calibrated,
     ),
     ShellyBluTrvBinarySensorDescription(
         key="not_mounted",
         translation_key="not_mounted",
-        icon="mdi:radiator-off",
+        device_class=BinarySensorDeviceClass.PROBLEM,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda state: state.status.not_mounted,
     ),
     ShellyBluTrvBinarySensorDescription(
         key="boost_active",
         translation_key="boost_active",
-        icon="mdi:fire",
         value_fn=lambda state: state.status.boost_active,
     ),
     ShellyBluTrvBinarySensorDescription(
         key="override_active",
         translation_key="override_active",
-        icon="mdi:thermometer-alert",
         value_fn=lambda state: state.status.override_active,
     ),
 ]

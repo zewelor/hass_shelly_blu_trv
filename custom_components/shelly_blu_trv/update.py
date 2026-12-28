@@ -40,7 +40,7 @@ async def _async_fetch_version(hass: HomeAssistant) -> str:
         response.raise_for_status()
         version = _version(await response.text(errors="replace"))
     if version is None:
-        raise UpdateFailed("Unrecognized Shelly BLU TRV firmware version")
+        raise UpdateFailed(translation_domain=DOMAIN, translation_key="invalid_firmware")
     return version
 
 

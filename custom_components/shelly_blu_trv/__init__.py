@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -23,7 +24,12 @@ from .const import (
     DOMAIN,
     PLATFORMS,
 )
-from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
+from .coordinator import (
+    SUPPORTS_ENTRY_ISSUES,
+    ShellyBluTrvConfigEntry,
+    ShellyBluTrvCoordinator,
+    pairing_issue_id,
+)
 from .services import async_setup_services
 from .update import setup_firmware
 
@@ -85,8 +91,9 @@ async def async_setup_entry(
         ble_device = async_ble_device_from_address(hass, address, connectable=True)
     if ble_device is None:
         raise ConfigEntryNotReady(
-            f"Could not find Shelly BLU TRV {device_name} ({address}). "
-            "Ensure a Bluetooth proxy is in range."
+            translation_domain=DOMAIN,
+            translation_key="device_unavailable",
+            translation_placeholders={"name": device_name, "address": address},
         )
 
     coordinator = ShellyBluTrvCoordinator(
@@ -119,3 +126,9 @@ async def async_unload_entry(
 ) -> bool:
     """Unload a config entry."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ShellyBluTrvConfigEntry) -> None:
+    """Clear the repair on versions without automatic config entry cleanup."""
+    if not SUPPORTS_ENTRY_ISSUES:
+        ir.async_delete_issue(hass, DOMAIN, pairing_issue_id(entry.entry_id))

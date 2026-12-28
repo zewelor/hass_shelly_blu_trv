@@ -33,17 +33,16 @@ from homeassistant.components.bluetooth import (
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
-from homeassistant.components.persistent_notification import async_create as pn_create
-from homeassistant.components.persistent_notification import async_dismiss as pn_dismiss
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
 from homeassistant.helpers.device_registry import async_get as dr_async_get
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import schedule
-from .const import POLL_INTERVAL
+from .const import DOMAIN, POLL_INTERVAL
 from .shelly_ble import (
     RpcRejectedError,
     ShellyBluTrvBleClient,
@@ -51,6 +50,9 @@ from .shelly_ble import (
     ShellyBluTrvStatus,
     parse_bthome_advertisement,
 )
+
+# Earlier Home Assistant versions cannot link issues to config entries.
+SUPPORTS_ENTRY_ISSUES = hasattr(ir.IssueRegistry, "async_clear_config_entry")
 
 CONFIG_POLL_INTERVAL = 3600  # Re-fetch Trv.GetConfig at most once per hour
 EXT_TEMP_MIN_INTERVAL = 60    # Minimum seconds between SetExternalTemperature BLE calls
@@ -87,6 +89,11 @@ SHORT_AUTH_RETRY_INTERVAL = 300  # 5 minutes
 # link ("OPEN_EVT in unexpected state", "Timeout waiting for teardown"); an
 # encryption interrupted that way preceded every permanent bond loss.
 PROXY_COOLDOWN = 3.0  # seconds
+
+
+def pairing_issue_id(entry_id: str) -> str:
+    """Identify a valve's repair across reloads."""
+    return f"pairing_failed_{entry_id}"
 
 
 class _Attempt:
@@ -421,8 +428,6 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self._confirmed_target_at: float = 0
         self._auth_failed_at: float = 0  # epoch time of last auth failure; 0 = never
         self._auth_retry_interval: int = AUTH_RETRY_INTERVAL  # set per failure
-        self._bond_notification_id = f"shelly_blu_trv_bond_{self.base_unique_id}"
-        self._bond_failure_notified = False
         self._probe_in_progress: bool = True  # True until startup probe completes,
         # blocking polls from firing before the probe has had a chance to run.
         # Set back to False in async_startup_probe() finally block.
@@ -702,8 +707,12 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             remaining = self._auth_failed_at + self._auth_retry_interval - time.time()
             if remaining > 0:
                 raise HomeAssistantError(
-                    f"Bluetooth authentication failed for {self.device_name}. "
-                    f"Try again in {math.ceil(remaining / 60)} min."
+                    translation_domain=DOMAIN,
+                    translation_key="authentication_failed",
+                    translation_placeholders={
+                        "name": self.device_name,
+                        "minutes": str(math.ceil(remaining / 60)),
+                    },
                 )
         return verified
 
@@ -742,7 +751,11 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
     async def async_write_command(self, method: str, params: dict[str, Any]) -> None:
         """Surface failed entity commands while accepting a null acknowledgement."""
         if await self.async_rpc_command(method, params) is COMMAND_FAILED:
-            raise HomeAssistantError(f"{method} failed")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
+                translation_placeholders={"method": method},
+            )
 
     @callback
     def _status_failed(self, reason: str) -> None:
@@ -790,8 +803,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         # A previous coordinator may have raised the notice before an entry reload.
         if self._is_current_entry():
-            pn_dismiss(self.hass, self._bond_notification_id)
-            self._bond_failure_notified = False
+            ir.async_delete_issue(
+                self.hass, DOMAIN, pairing_issue_id(self.config_entry.entry_id)
+            )
         self.state.last_rpc_poll = time.time()
         if not self.status_available and not self._stopped:
             self.status_available = True
@@ -1090,22 +1104,31 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             and getattr(self.config_entry, "runtime_data", None) is self
         )
 
-    def _notify_bond_failure(self) -> None:
-        """Notify once until the TRV returns a valid status."""
-        if self._bond_failure_notified or not self._is_current_entry():
+    def _notify_bond_failure(self, *, update_only: bool = False) -> None:
+        """Update one repair until the valve returns a valid status."""
+        if not self._is_current_entry():
             return
-        pn_create(
+        entry_id = self.config_entry.entry_id
+        issue_id = pairing_issue_id(entry_id)
+        if update_only:
+            # A repair can survive a reload even though the retry delay resets.
+            issue = ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id)
+            if issue is None or not issue.active:
+                return
+        ir.async_create_issue(
             self.hass,
-            (
-                f"**{self.device_name}** could not establish a secure Bluetooth connection. "
-                f"The integration waits {self._auth_retry_interval // 60} min before retrying.\n\n"
-                "If this persists, put this TRV in BLE pairing mode and press "
-                "**Reconnect Bluetooth** on its device page while bLE is flashing."
-            ),
-            title=f"Shelly BLU TRV: Bluetooth authentication failed ({self.device_name})",
-            notification_id=self._bond_notification_id,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="pairing_failed",
+            translation_placeholders={
+                "name": self.device_name,
+                "address": self.address,
+                "minutes": str(self._auth_retry_interval // 60),
+            },
+            **({"config_entry_id": entry_id} if SUPPORTS_ENTRY_ISSUES else {}),
         )
-        self._bond_failure_notified = True
 
     def _auth_paused(self) -> bool:
         """Check under the device lock so queued requests see the latest failure."""
@@ -1142,16 +1165,16 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             err,
         )
         self._auth_failed_at = time.time()
-        if not first_startup_failure:
-            self._notify_bond_failure()
+        self._notify_bond_failure(update_only=first_startup_failure)
         return False
 
     async def async_poll_status(self) -> None:
         """Surface failed or paused reads to the user who requested them."""
         if not await _shielded(self._async_update_impl(None)):
             raise HomeAssistantError(
-                f"Could not refresh status for {self.device_name}. Check the Bluetooth "
-                "proxy and use Reconnect Bluetooth if authentication is paused."
+                translation_domain=DOMAIN,
+                translation_key="refresh_failed",
+                translation_placeholders={"name": self.device_name},
             )
 
     async def async_reconnect(self) -> None:
@@ -1174,8 +1197,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             self._retry_transport_error(err)
             self._status_failed(repr(err))
             raise HomeAssistantError(
-                f"Could not read {self.device_name} over Bluetooth. Check the proxy "
-                "and press Reconnect Bluetooth while bLE is flashing on the valve."
+                translation_domain=DOMAIN,
+                translation_key="reconnect_failed",
+                translation_placeholders={"name": self.device_name},
             ) from err
         self.async_update_listeners()
 
@@ -1452,7 +1476,11 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             )
             self._last_ext_temp_sent = prev_sent
             self._last_ext_temp_time = 0  # don't rate-limit the retry
-            raise HomeAssistantError("TRV.SetExternalTemperature failed")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
+                translation_placeholders={"method": "TRV.SetExternalTemperature"},
+            )
         return True
 
     async def _async_rpc_command_impl(

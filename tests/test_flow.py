@@ -1,5 +1,6 @@
 """Exercise setup and pairing through Home Assistant's config flow manager."""
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -109,6 +110,57 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.client.set_source_hint.assert_not_called()
         self.client.disconnect.assert_awaited_once()
         self.assert_trv_entry(result, "Office")
+
+    async def test_manual_setup_finishes_pending_bluetooth_discovery(self):
+        discovery = await self.flow.async_init(
+            cf.DOMAIN, context={"source": "bluetooth"}, data=self.trv
+        )
+        self.assertEqual(discovery["step_id"], "bluetooth_confirm")
+        manual = await self.start_manual()
+        pair = await self.flow.async_configure(
+            manual["flow_id"], {CONF_ADDRESS: "02000000abcd", "name": "Office"}
+        )
+        self.assertEqual(pair.get("step_id"), "pair", pair)
+        result = await self.flow.async_configure(pair["flow_id"], {})
+        self.assert_trv_entry(result, "Office")
+        self.assertEqual(self.entries.async_entries(cf.DOMAIN), [result["result"]])
+        self.assertFalse(self.flow.async_progress())
+        self.client.connect.assert_awaited_once()
+
+    async def test_manual_setup_cannot_replace_active_bluetooth_pairing(self):
+        proxy = "02:00:00:00:00:01"
+        self.scanners.return_value = [
+            Mock(scanner=Mock(source=proxy), ble_device=Mock(details={"source": proxy}))
+        ]
+        discovery = await self.flow.async_init(
+            cf.DOMAIN, context={"source": "bluetooth"}, data=self.trv
+        )
+        pair = await self.flow.async_configure(discovery["flow_id"], {"name": "Office"})
+        connecting = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def connect():
+            connecting.set()
+            await resume.wait()
+
+        self.client.connect.side_effect = connect
+        pairing = asyncio.create_task(
+            self.flow.async_configure(pair["flow_id"], {cf.CONF_PREFERRED_PROXY: proxy})
+        )
+        try:
+            await asyncio.wait_for(connecting.wait(), 5)
+            manual = await self.start_manual()
+            duplicate = await self.flow.async_configure(
+                manual["flow_id"], {CONF_ADDRESS: "02000000abcd"}
+            )
+        finally:
+            resume.set()
+            result = await pairing
+
+        self.assertEqual(duplicate["type"], FlowResultType.ABORT)
+        self.assertEqual(duplicate["reason"], "already_in_progress")
+        self.assert_trv_entry(result, "Office", proxy)
+        self.client.connect.assert_awaited_once()
 
     async def test_invalid_mac_then_device_comes_into_range(self):
         self.discovered.return_value = []

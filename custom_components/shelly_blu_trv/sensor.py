@@ -81,7 +81,6 @@ SENSOR_DESCRIPTIONS: list[ShellyBluTrvSensorDescription] = [
     ShellyBluTrvSensorDescription(
         key="valve_position",
         translation_key="valve_position",
-        icon="mdi:valve",
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
         value_fn=lambda state: state.status.pos,

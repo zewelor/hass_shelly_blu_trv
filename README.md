@@ -5,6 +5,16 @@ on or off, use boost and manage schedules stored on the valve. You need Home Ass
 2026.3 or later and a Bluetooth adapter or proxy in range that supports **active connections**.
 You can use an ESPHome Bluetooth proxy without a Shelly gateway.
 
+## Supported devices and limitations
+
+This integration supports the **Shelly BLU TRV** (`SBTR-001AEU`). Setup checks
+that the valve reports model `BluTRV`, even when you enter an address manually.
+Other Shelly devices, including Wi-Fi radiator valves, are unsupported.
+
+A passive Bluetooth scanner can receive broadcasts but cannot pair, read
+full status or send commands. Local heating control works without internet
+access. Firmware checks need internet access and only report new versions.
+
 ## Installation
 
 1. Open **Settings → Marketplace → Add from link** and add
@@ -51,7 +61,39 @@ Removing an entry does not send an unpair command or delete schedules on the
 valve. If you want to delete rules, [remove them](#remove-a-rule) before
 deleting the entry.
 
+## Entities and updates
+
+Each valve has its own device page. Use **Identify** to display `HELLO` on
+the valve if you’re unsure which radiator you’ve selected.
+
+| Entity type | What you can do or read |
+| --- | --- |
+| Climate | Select Heat or Off, set a target in 0.5 °C steps, or choose `boost` for 30 minutes and `none` to cancel. The valve supplies the target limits, which default to 5–30 °C. |
+| Sensor | Battery percentage, current temperature, target temperature, external temperature and valve position. Bluetooth signal strength and Last successful status read are disabled by default. |
+| Binary sensor | Battery low, Not calibrated, Not mounted, Boost active and Override active. |
+| Number | Send an external temperature (−40 to 60 °C) or set the minimum valve position (0–100%). |
+| Switch | Toggle Floor heating mode and Silent mode, or pause and resume individual schedule rules when the valve reports a schedule revision. |
+| Button | Calibrate, Sync time, Identify, Refresh status and Reconnect Bluetooth. |
+| Update | Compare the installed firmware with the latest version. Install firmware separately. |
+
+Bluetooth broadcasts update battery, temperatures and signal strength as
+they arrive. The integration requests full status about every five minutes
+and normally reads configuration and device information hourly. Commands
+to valves on the same proxy run one at a time, so reads can be delayed.
+Rapid temperature changes replace pending requests. Home Assistant reports
+an error if it cannot verify the final target within 60 seconds.
+
+Enabled firmware entities share a check of
+[Shelly’s version file](https://repo.shelly.cloud/firmware/BLE_DEVICES/SBTR-001AEU.txt)
+when the first one loads and daily thereafter.
+
 ## Schedules stored on the valve
+
+When the valve reports a schedule revision, each rule gets a switch showing
+its ID, time and target. Turn a switch off to pause a rule without deleting
+it. After an edit on the valve, the next full status read detects the changed
+revision and refreshes the switches. Use **Refresh status** to check sooner.
+If the valve omits the revision, use the actions below to manage rules.
 
 In **Developer Tools → Actions**, choose a Shelly BLU TRV action and select
 one valve. In the script examples below, replace `climate.office` with that
@@ -86,7 +128,10 @@ one of `target_c` or `pos`. The same fields can be used when updating a rule.
 | `pos` | Valve position from 0 to 100%, as a whole number. |
 | `enable` | Optional. Use `true` to enable the rule or `false` to pause it. |
 
-This example requests 20.5 °C at 07:30 on weekdays. The optional
+This example requests 20.5 °C at 07:30 on weekdays by the valve’s clock.
+Each time the valve entry loads, the integration attempts to set the valve’s
+clock and time zone to UTC. **Sync time** does the same on demand. Account
+for your local offset and daylight saving time when choosing a rule. The optional
 `response_variable` saves the new rule’s ID as `created.rule_id`.
 
 ```yaml
@@ -127,21 +172,70 @@ data:
   rule_id: 3
 ```
 
-**If a change times out, list the rules before retrying.** The valve may have
-applied it. Check the valve’s clock and confirm that the rule runs as expected.
+**If a change times out or a switch cannot confirm it, [list the rules](#list-rules)
+before retrying.** The valve may have applied the change. Compare the returned
+IDs and settings with what you requested to avoid creating a duplicate rule.
+Check the valve’s clock and confirm that the rule runs as expected.
 The [automated tests](tests/test_runtime.py) simulate Bluetooth.
 
-## Everyday use
+## Automation examples
 
-- **Room sensor** — use `number.set_value` to send a reading in °C to the valve’s
-  **External temperature** number entity.
-- **Firmware** — enabled firmware entities share a daily check of
-  [Shelly’s version file](https://repo.shelly.cloud/firmware/BLE_DEVICES/SBTR-001AEU.txt).
-  The integration reports updates. Install valve firmware separately.
-- **Temperature changes** — rapid taps replace pending temperature requests.
-  Home Assistant reports an error if it cannot verify the final target within 60 seconds.
+Paste each example into a separate automation’s YAML editor and replace the
+example entity IDs with your own.
+
+### Use a room thermometer
+
+If the radiator warms the valve’s built-in sensor, send readings from a
+thermometer elsewhere in the room. Use the valve’s **External temperature**
+number as the destination. The sensor of the same name shows what the valve
+broadcasts. This example assumes both entities use °C and skips missing or
+out-of-range readings.
+
+```yaml
+alias: Send office temperature to the radiator valve
+triggers:
+  - trigger: time_pattern
+    minutes: "/2"
+variables:
+  reading: "{{ states('sensor.office_thermometer') | float(none) }}"
+conditions:
+  - condition: template
+    value_template: "{{ reading is number and -40 <= reading <= 60 }}"
+actions:
+  - action: number.set_value
+    target:
+      entity_id: number.office_external_temperature
+    data:
+      value: "{{ reading | round(1) }}"
+```
+
+The automation runs every two minutes even when the reading stays constant.
+The integration skips writes less than a minute apart and changes below
+0.3 °C. After ten minutes it accepts the next reading even if unchanged.
+The automation must keep supplying readings for these periodic updates.
+
+### Warm the bathroom before a morning shower
+
+This automation starts a 30-minute boost at 06:30 Home Assistant time.
+Use a [rule stored on the valve](#add-a-rule) for a recurring temperature
+target that should also run while Home Assistant is offline.
+
+```yaml
+alias: Boost the bathroom radiator in the morning
+triggers:
+  - trigger: time
+    at: "06:30:00"
+actions:
+  - action: climate.set_preset_mode
+    target:
+      entity_id: climate.bathroom
+    data:
+      preset_mode: boost
+```
 
 ## Troubleshooting
+
+### Some entities are unavailable
 
 If a status read fails, the climate entity, valve position, minimum valve
 position, switches and binary sensors become unavailable until a successful
@@ -154,6 +248,8 @@ If a reply omits the valve position, the position is unknown until another
 read supplies it. If Shelly’s firmware check fails, only the firmware update
 entity becomes unavailable. Local control keeps working.
 
+### Check when the valve last responded
+
 Open the valve’s options to see its last successful status read in Home Assistant’s time zone.
 A dash means no successful read since startup or reload. Use **Refresh status**
 on the device page, then reopen options to see the result. Refresh reports
@@ -163,11 +259,21 @@ read time stays unchanged.
 For automations, enable the **Last successful status read** sensor. It’s disabled
 by default for new valves to avoid frequent history entries. Existing settings stay unchanged.
 
-If Bluetooth authentication fails, check the selected proxy. To retry during
-the pause, put the valve in [pairing mode](#pairing) and press **Reconnect Bluetooth**
-once on its device page. This reads status without changing the target or schedules.
-Before restarting or reloading, download diagnostics to save `first_pair_failure`
-and timings for up to 20 recent Bluetooth attempts.
+### Bluetooth authentication warning in Repairs
+
+If the integration cannot restore a secure connection, **Settings → System →
+Repairs** shows the affected valve and the retry pause (5 or 30 minutes).
+The first authentication failure at startup allows a five-minute retry
+before raising a warning.
+
+1. Check that the selected proxy is online, in range and paired with this valve.
+2. To retry during the pause, [press the valve’s button once](#pairing).
+   While `bLE` flashes, press **Reconnect Bluetooth** once on its device page.
+   This reads status without changing the target or schedules. A successful
+   status read clears the warning.
+3. If the problem persists, download diagnostics before restarting or
+   reloading. The report includes `first_pair_failure` and timings for up to
+   20 recent Bluetooth attempts.
 
 ## Tests
 
