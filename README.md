@@ -275,6 +275,42 @@ before raising a warning.
    reloading. The report includes `first_pair_failure` and timings for up to
    20 recent Bluetooth attempts.
 
+### ESPHome Bluetooth proxy troubleshooting
+
+Start with the [ESPHome Bluetooth proxy defaults](https://esphome.io/components/bluetooth_proxy/).
+Temperature and battery broadcasts can arrive even when **Refresh status**
+fails. Check `failed_stage` in the valve’s `ble_attempts` diagnostics.
+
+- **Missing broadcasts** — The [BLE tracker](https://esphome.io/components/esp32_ble_tracker/)
+  listens for `window` during each `interval`. On Ethernet we tried 320 ms
+  instead of 30 ms every 320 ms. This leaves less radio time for connections.
+- **Connection setup** (`connect`) — Check range, pairing and active connection
+  support first. ESPHome pauses the tracker while connecting. The experimental
+  [build flag](https://esphome.io/components/esphome/#build_flags) below extended
+  Bluedroid’s separate setup window from 30 to 60 ms every 60 ms.
+- **During a request** (`response` or `verify`) — If ESPHome logs confirm
+  repeated drops before the reply, try `connection_scan_window: 30ms` under
+  `scan_parameters` to shorten scans while connected. We haven’t tested this
+  option. Disconnecting after a completed request is normal.
+
+**Tested example for an Ethernet-only ESP32** (ESPHome 2026.12.2, ESP-IDF 6.1.1).
+Merge these settings into the proxy’s existing YAML. Test one change at a time.
+
+```yaml
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 320ms
+    window: 320ms
+
+esphome:
+  build_flags:
+    - "-DBTM_BLE_SCAN_FAST_WIN=BTM_BLE_SCAN_FAST_INT"
+```
+
+With the tracker at 320/320 ms in both runs, a distant valve returned full
+status in 25/30 trials without the flag and 30/30 with it. The flag relies
+on Bluedroid internals. Recheck it after ESP-IDF upgrades.
+
 ## Tests
 
 On Linux with Python 3.14.2 or later in the 3.14 series, activate a virtual environment and run
