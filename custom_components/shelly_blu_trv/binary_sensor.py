@@ -18,6 +18,8 @@ from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 from .shelly_ble import ShellyBluTrvState
 
+PARALLEL_UPDATES = 0  # The coordinator queues BLE operations per valve and proxy.
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellyBluTrvBinarySensorDescription(BinarySensorEntityDescription):

@@ -14,6 +14,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
+PARALLEL_UPDATES = 0  # The coordinator queues BLE operations per valve and proxy.
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellyBluTrvButtonDescription(ButtonEntityDescription):
@@ -98,6 +100,7 @@ async def async_setup_entry(
 class ShellyBluTrvButton(ShellyBluTrvEntity, ButtonEntity):
     """Button entity for Shelly BLU TRV."""
 
+    _requires_status = False
     entity_description: ShellyBluTrvButtonDescription
 
     def __init__(

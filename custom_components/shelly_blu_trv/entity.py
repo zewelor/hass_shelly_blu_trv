@@ -7,7 +7,7 @@ from homeassistant.components.bluetooth.passive_update_coordinator import (
 )
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 
-from .const import DOMAIN, MANUFACTURER
+from .const import MANUFACTURER
 from .coordinator import ShellyBluTrvCoordinator
 
 
@@ -15,6 +15,7 @@ class ShellyBluTrvEntity(PassiveBluetoothCoordinatorEntity):
     """Base class for Shelly BLU TRV entities."""
 
     _attr_has_entity_name = True
+    _requires_status = True
 
     def __init__(self, coordinator: ShellyBluTrvCoordinator) -> None:
         """Initialize the entity."""
@@ -27,4 +28,11 @@ class ShellyBluTrvEntity(PassiveBluetoothCoordinatorEntity):
             model=coordinator.state.model,
             name=coordinator.device_name,
             sw_version=coordinator.state.firmware,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Keep broadcast values and recovery actions usable during a failed poll."""
+        return super().available and (
+            not self._requires_status or self.coordinator.status_available
         )

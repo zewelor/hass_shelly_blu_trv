@@ -294,8 +294,9 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(co.ActiveBluetoothDataUpdateCoordinator, "async_start"),
             patch.object(co, "async_track_time_interval"),
+            # Simulate the optional raw packet API even on HA 2026.3.
             patch.object(
-                bluetooth, "async_register_advertisement_callback"
+                bluetooth, "async_register_advertisement_callback", create=True
             ) as register,
         ):
             cancel = self.a.async_start()

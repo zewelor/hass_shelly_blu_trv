@@ -12,6 +12,7 @@ from homeassistant.components import persistent_notification as pn
 from homeassistant.components.climate import HVACMode
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util.unit_system import METRIC_SYSTEM
 
 from custom_components.shelly_blu_trv import coordinator as co
 from custom_components.shelly_blu_trv import shelly_ble as ble
@@ -283,7 +284,8 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch.object(co, "_fallback_queue", co._ProxyQueue()))
         self.enterContext(patch.object(co, "PROXY_COOLDOWN", 0))
-        self.enterContext(patch.object(co.bluetooth, "async_register_advertisement_callback"))
+        if hasattr(co.bluetooth, "async_register_advertisement_callback"):
+            self.enterContext(patch.object(co.bluetooth, "async_register_advertisement_callback"))
         self.enterContext(patch.object(co, "RETRY_DELAY", 0))
         self.enterContext(patch.object(co, "MAX_RETRIES", 2))
         self.c = co.ShellyBluTrvCoordinator(
@@ -378,8 +380,10 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.client.async_get_config = AsyncMock(return_value={})
         self.client.async_get_device_info = AsyncMock(return_value={})
-        await self.c.async_poll_status()
-        await self.c.async_poll_status()
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_poll_status()
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_poll_status()
         self.client.connect.assert_awaited_once()
         self.assertEqual(changes, [])
 
@@ -396,11 +400,14 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         changes = self.watch_notifications()
         self.client.async_get_status = AsyncMock(side_effect=denied)
         self.client.async_rpc_call = AsyncMock()
-        _, _, result = await asyncio.gather(
+        failed, paused, result = await asyncio.gather(
             self.c.async_poll_status(),
             self.c.async_poll_status(),
             self.c.async_rpc_command("TRV.GetStatus", {"id": 0}),
+            return_exceptions=True,
         )
+        self.assertIsInstance(failed, HomeAssistantError)
+        self.assertIsInstance(paused, HomeAssistantError)
         self.client.connect.assert_awaited_once()
         self.assertIs(result, COMMAND_FAILED)
         self.assertEqual(changes, [])
@@ -409,9 +416,11 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         denied = ble.BleakError("Insufficient encryption")
         self.client.async_get_status = AsyncMock(side_effect=denied)
         self.client.async_set_time = AsyncMock(side_effect=denied)
-        await self.c.async_poll_status()
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_poll_status()
         await self.c.async_startup_probe()
-        await self.c.async_poll_status()
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_poll_status()
         self.client.async_get_status.assert_awaited_once()
 
     async def test_failed_reconnect_leaves_ordinary_requests_paused(self):
@@ -420,7 +429,8 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.async_rpc_call = AsyncMock()
         with self.assertRaisesRegex(HomeAssistantError, "Bluetooth"):
             await self.c.async_reconnect()
-        await self.c.async_poll_status()
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_poll_status()
         result = await self.c.async_rpc_command("TRV.GetStatus", {"id": 0})
         self.assertIs(result, COMMAND_FAILED)
         self.client.connect.assert_awaited_once()
@@ -590,8 +600,10 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             )
             with self.subTest(code=code), patch.object(self.c, "_auth_failed_at", 0):
                 self.client.async_get_status = AsyncMock(side_effect=error)
-                await self.c.async_poll_status()
-                await self.c.async_poll_status()
+                with self.assertRaises(HomeAssistantError):
+                    await self.c.async_poll_status()
+                with self.assertRaises(HomeAssistantError):
+                    await self.c.async_poll_status()
                 self.client.async_get_status.assert_awaited_once()
 
     async def test_auth_notice_uses_actual_pause_and_avoids_guessing_the_cause(self):
@@ -854,9 +866,12 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.async_get_status = AsyncMock(
             side_effect=[TimeoutError(), ble.ShellyBluTrvStatus(target_C=22)]
         )
+        states = []
+        self.c.async_update_listeners.side_effect = lambda: states.append(self.c.status_available)
         self.assertTrue(await self.c.async_set_target_verified(22, 0))
         self.client.async_rpc_call.assert_awaited_once()
         self.assertEqual(self.client.connect.await_count, 3)
+        self.assertEqual(states, [True])
 
     async def test_lost_ack_resends_only_after_confirmed_mismatch(self):
         self.client.async_rpc_call = AsyncMock(side_effect=[TimeoutError(), None])
@@ -925,6 +940,30 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(duplicate)
         self.assertEqual(self.c.state.status.target_C, 19)
         climate.async_write_ha_state.assert_not_called()
+
+    async def test_superseded_verification_fails_while_next_target_is_paused(self):
+        reading, resume = asyncio.Event(), asyncio.Event()
+
+        async def fail_read():
+            reading.set()
+            await resume.wait()
+            raise ble.BleakError("Insufficient encryption")
+
+        self.client.async_rpc_call = AsyncMock(return_value=None)
+        self.client.async_get_status = AsyncMock(side_effect=fail_read)
+        async with asyncio.timeout(2):
+            first = asyncio.create_task(self.c.async_set_target_verified(21, 0))
+            await reading.wait()
+            last = asyncio.create_task(self.c.async_set_target_verified(22, 0))
+            resume.set()
+            self.assertIsNone(await first)
+            with self.assertRaises(HomeAssistantError):
+                await last
+        self.client.async_rpc_call.assert_awaited_once_with(
+            "TRV.SetTarget", {"id": 0, "target_C": 21}
+        )
+        self.client.async_get_status.assert_awaited_once()
+        self.assertFalse(self.c.status_available)
 
     async def test_new_target_supersedes_connecting_write_even_if_cached(self):
         self.c._record_confirmed_target(20)
@@ -1087,11 +1126,12 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.client.async_get_config.assert_awaited_once()
         self.client.async_get_device_info.assert_awaited_once()
         entity = ShellyBluTrvClimate(self.c)
+        entity.hass = self.c.hass
+        entity.hass.config.units = METRIC_SYSTEM
         entity._update_attrs()
-        self.assertEqual(
-            (entity.native_target_temperature, entity.native_current_temperature),
-            (4, 18),
-        )
+        attributes = entity.state_attributes
+        self.assertEqual(attributes["temperature"], 4)
+        self.assertEqual(attributes["current_temperature"], 18)
         self.assertEqual(entity.min_temp, 4)
         self.assertEqual(entity.hvac_mode, "off")
 
@@ -1139,6 +1179,34 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.state.status.min_target_C, 4)
         self.client.disconnect.assert_awaited_once()
 
+    async def test_fallback_poll_waits_for_probe_and_skips_recent_poll(self):
+        self.mock_schedule_poll(None)
+        self.client.async_set_time = AsyncMock()
+        info = Mock(device=None, rssi=-75)
+        with (
+            patch.object(co.ActiveBluetoothDataUpdateCoordinator, "async_start"),
+            patch.object(co, "async_track_time_interval") as track,
+            patch.object(co, "time") as clock,
+        ):
+            clock.time.return_value = 10_000
+            self.addCleanup(self.c.async_start())
+            tick = track.call_args.args[1]
+            create = self.c.hass.async_create_task
+            tick(None)
+            self.assertFalse(self.c._needs_poll(info, None))
+            await self.c.async_startup_probe()
+            self.assertTrue(self.c._needs_poll(info, None))
+            await self.c._async_update(info)
+            self.assertFalse(self.c._needs_poll(info, None))
+            tick(None)
+            create.assert_not_called()
+            clock.time.return_value += co.POLL_INTERVAL
+            self.assertFalse(self.c._needs_poll(info, co.POLL_INTERVAL - 1))
+            self.assertTrue(self.c._needs_poll(info, co.POLL_INTERVAL))
+            tick(None)
+            await create.call_args.args[0]
+            self.assertEqual(self.client.async_get_status.await_count, 2)
+
     async def test_poll_failure_preserves_flags_and_timestamp(self):
         self.c.state.status.not_mounted = True
         self.c.state.last_rpc_poll = 123
@@ -1146,7 +1214,50 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await self.c._async_update(None)
         self.assertTrue(self.c.state.status.not_mounted)
         self.assertEqual(self.c.state.last_rpc_poll, 123)
-        self.c.async_update_listeners.assert_not_called()
+        self.c.async_update_listeners.assert_called_once()
+
+    async def test_interrupted_poll_does_not_hide_newer_reconnect(self):
+        self.client.async_get_status = AsyncMock(
+            side_effect=[TimeoutError(), ble.ShellyBluTrvStatus(pos=40)]
+        )
+
+        async def recover_then_pause(job, retry):
+            await self.c.async_reconnect()
+            self.c._auth_failed_at = co.time.time()
+
+        self.c._wait_for_poll_retry = recover_then_pause
+        with self.assertRaises(HomeAssistantError):
+            await self.c.async_poll_status()
+        self.assertEqual(self.c.state.status.pos, 40)
+        self.assertTrue(self.c.status_available)
+
+    async def test_poll_outage_logged_once_until_target_verification(self):
+        self.client.async_get_status = AsyncMock(side_effect=TimeoutError("no response"))
+        self.client.async_rpc_call = AsyncMock(return_value=None)
+        with self.assertLogs(co.__name__, level="INFO") as logs:
+            await self.c._async_update(None)
+            await self.c._async_update(None)
+            self.c.async_update_listeners.assert_called_once()
+            self.client.async_get_status.side_effect = None
+            self.client.async_get_status.return_value = ble.ShellyBluTrvStatus(target_C=22)
+            self.assertTrue(await self.c.async_set_target_verified(22, 0))
+            await self.c.async_reconnect()
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("unavailable", logs.output[0])
+        self.assertIn("recovered", logs.output[1])
+
+    async def test_bluetooth_loss_logged_once_until_next_advertisement(self):
+        info = Mock(device=None, rssi=-75, manufacturer_data={}, service_data={}, time=10)
+        with self.assertLogs(co.__name__, level="INFO") as logs:
+            self.c._async_handle_unavailable(info)
+            self.c._async_handle_unavailable(info)
+            self.assertFalse(self.c.available)
+            self.c._async_handle_bluetooth_event(info, None)
+            self.c._async_handle_bluetooth_event(info, None)
+            self.assertTrue(self.c.available)
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("unavailable", logs.output[0])
+        self.assertIn("recovered", logs.output[1])
 
 
 class AdvertisementTests(unittest.TestCase):

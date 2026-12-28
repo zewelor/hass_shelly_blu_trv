@@ -13,6 +13,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
+PARALLEL_UPDATES = 0  # The coordinator queues BLE operations per valve and proxy.
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -37,6 +39,7 @@ class ShellyBluTrvExternalTemp(ShellyBluTrvEntity, NumberEntity):
     instead of its built-in sensor.
     """
 
+    _requires_status = False
     _attr_translation_key = "external_temperature"
     _attr_device_class = NumberDeviceClass.TEMPERATURE
     _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS

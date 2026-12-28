@@ -19,6 +19,8 @@ from .const import DOMAIN
 from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
+PARALLEL_UPDATES = 0  # The coordinator queues BLE operations per valve and proxy.
+
 # Default version file used by BluTrv.CheckForUpdates on the BLU Gateway Gen3.
 _VERSION_URL = "https://repo.shelly.cloud/firmware/BLE_DEVICES/SBTR-001AEU.txt"
 DATA_FIRMWARE = f"{DOMAIN}_firmware"
@@ -65,6 +67,7 @@ async def async_setup_entry(
 class ShellyBluTrvUpdate(ShellyBluTrvEntity, UpdateEntity):
     """Report newer firmware without offering installation over Bluetooth."""
 
+    _requires_status = False
     _attr_device_class = UpdateDeviceClass.FIRMWARE
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -84,6 +87,11 @@ class ShellyBluTrvUpdate(ShellyBluTrvEntity, UpdateEntity):
         )
         if first:
             self.hass.async_create_task(self._firmware.async_refresh())
+
+    @property
+    def available(self) -> bool:
+        """Require both the valve and a successful firmware service check."""
+        return super().available and self._firmware.last_update_success
 
     @property
     def installed_version(self) -> str | None:

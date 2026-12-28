@@ -23,10 +23,23 @@ configuration’s `custom_components/` directory. Install only one copy.
 ## Pairing
 
 1. Go to **Settings → Devices & services → Add integration → Shelly BLU TRV**.
-2. Select the valve or enter its Bluetooth MAC address. Select the proxy you want to use.
-3. If the valve is already paired with that proxy, continue setup. Otherwise,
+2. Under **Device or MAC address**, select the valve or enter its Bluetooth
+   address, such as `02:00:00:00:AB:CD`. If Home Assistant discovered the valve
+   automatically, confirm the address shown. **Device name** is the label for
+   this valve. You can keep the suggested name or enter a room name.
+3. Choose a **Preferred Bluetooth proxy**. **Auto (best available)** lets the
+   integration choose a connection and change it as availability changes.
+   Selecting a specific proxy keeps active connections on that proxy. If it
+   goes offline, the integration will wait for it instead of switching proxies.
+4. If the valve is already paired with that proxy, continue setup. Otherwise,
    [press the valve’s button once](https://kb.shelly.cloud/knowledge-base/shelly-blu-trv)
    and confirm setup while `bLE` flashes. Do not hold the button.
+
+To change the preferred proxy, open the valve’s options under **Settings →
+Devices & services → Shelly BLU TRV**. Changing the preferred proxy reloads
+only that valve’s entry. The Bluetooth adapter or proxy stores the pairing
+keys. There’s no password to update in Home Assistant. A different proxy
+may need to pair with the valve.
 
 ## Removing the integration
 
@@ -130,10 +143,22 @@ The [automated tests](tests/test_runtime.py) simulate Bluetooth.
 
 ## Troubleshooting
 
-Temperature broadcasts can still arrive when commands fail. Open the valve’s
-options to see its last successful status read in Home Assistant’s time zone.
+If a status read fails, the climate entity, valve position, minimum valve
+position, switches and binary sensors become unavailable until a successful
+read. Temperature sensors keep showing readings from Bluetooth broadcasts.
+If the last temperature came only from a status read, the sensor waits for a
+new reading. Battery broadcasts keep updating. If Home Assistant
+loses the Bluetooth signal entirely, all entities become unavailable until the
+signal returns. The integration retries status reads automatically.
+If a reply omits the valve position, the position is unknown until another
+read supplies it. If Shelly’s firmware check fails, only the firmware update
+entity becomes unavailable. Local control keeps working.
+
+Open the valve’s options to see its last successful status read in Home Assistant’s time zone.
 A dash means no successful read since startup or reload. Use **Refresh status**
-on the device page, then reopen options to see the result.
+on the device page, then reopen options to see the result. Refresh reports
+an error if the read fails or authentication is paused. The previous successful
+read time stays unchanged.
 
 For automations, enable the **Last successful status read** sensor. It’s disabled
 by default for new valves to avoid frequent history entries. Existing settings stay unchanged.
@@ -151,6 +176,15 @@ On Linux with Python 3.14.2 or later in the 3.14 series, activate a virtual envi
 ```sh
 python -m pip install -r requirements-test.txt
 python -m unittest discover -s tests -v
+```
+
+To check line coverage with the optional `coverage` package (tested with
+7.18.1), run the following commands. The targets are 100% for `config_flow.py`
+and more than 95% for each other module.
+
+```sh
+python -m coverage run --source=custom_components/shelly_blu_trv -m unittest discover -s tests
+python -m coverage report --precision=2 --show-missing
 ```
 
 [MIT license](LICENSE)

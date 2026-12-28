@@ -26,6 +26,8 @@ from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 from .shelly_ble import ShellyBluTrvState
 
+PARALLEL_UPDATES = 0  # The coordinator queues BLE operations per valve and proxy.
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -134,12 +136,16 @@ class ShellyBluTrvSensor(ShellyBluTrvEntity, SensorEntity):
         """Initialize the sensor."""
         super().__init__(coordinator)
         self.entity_description = description
+        self._requires_status = description.key == "valve_position"
         self._attr_unique_id = f"{coordinator.base_unique_id}-{description.key}"
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        self._attr_native_value = self.entity_description.value_fn(
-            self.coordinator.state
-        )
+        state = self.coordinator.state
+        if self.entity_description.key == "current_temperature":
+            self._requires_status = state.bthome.current_temperature is None
+        elif self.entity_description.key == "target_temperature":
+            self._requires_status = state.bthome.target_temperature is None
+        self._attr_native_value = self.entity_description.value_fn(state)
         self.async_write_ha_state()

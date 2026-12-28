@@ -359,6 +359,7 @@ class _TargetRequest:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     verified: bool = False
     attempt: _Attempt | None = None
+    unanswered_read_after: float | None = None
 
 
 type ShellyBluTrvConfigEntry = ConfigEntry[ShellyBluTrvCoordinator]
@@ -396,6 +397,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         self.base_unique_id = address.replace(":", "").lower()
 
         self.state = ShellyBluTrvState()
+        # HA tracks advertisement presence separately and treats a handled poll
+        # failure as a successful callback. Only a status reply ends an outage.
+        self.status_available = True
         # None means unknown. Only a confirmed empty list removes all switches.
         self.schedule_rules: dict[int, dict[str, Any]] | None = None
         self._listed_revision: int | None = None
@@ -741,19 +745,26 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             raise HomeAssistantError(f"{method} failed")
 
     @callback
+    def _status_failed(self, reason: str) -> None:
+        """Publish the loss once until a successful status read."""
+        if self.status_available and not self._stopped:
+            self.status_available = False
+            _LOGGER.info("Status unavailable for %s: %s", self.device_name, reason)
+            self.async_update_listeners()
+
+    @callback
     def _apply_status(self, status: ShellyBluTrvStatus) -> None:
         """Apply the reply before any await can deliver a newer advertisement."""
-        # Merge new values into existing status, preserving previous
-        # values for any fields that came back as None
         old = self.state.status
-        if status.pos is not None:
-            old.pos = status.pos
+        # A status value supersedes earlier broadcasts. Keep the sources
+        # separate so a failed poll can still expose newer broadcasts.
+        old.pos = status.pos
+        old.current_C = status.current_C
+        old.target_C = status.target_C
         if status.current_C is not None:
-            old.current_C = status.current_C
-            self.state.bthome.current_temperature = status.current_C
+            self.state.bthome.current_temperature = None
         if status.target_C is not None:
-            old.target_C = status.target_C
-            self.state.bthome.target_temperature = status.target_C
+            self.state.bthome.target_temperature = None
             self._record_confirmed_target(status.target_C)
         if status.steps is not None:
             old.steps = status.steps
@@ -782,6 +793,9 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             pn_dismiss(self.hass, self._bond_notification_id)
             self._bond_failure_notified = False
         self.state.last_rpc_poll = time.time()
+        if not self.status_available and not self._stopped:
+            self.status_available = True
+            _LOGGER.info("Status recovered for %s", self.device_name)
         _LOGGER.debug(
             "Poll result for %s: target=%.1f, current=%.1f, pos=%s",
             self.device_name,
@@ -876,7 +890,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
     async def _async_update_impl(
         self,
         service_info: BluetoothServiceInfoBleak | None,
-    ) -> None:
+    ) -> bool:
         """Poll the device for full status via RPC."""
         _LOGGER.debug("Polling %s for full status", self.device_name)
         # Lets the fallback timer skip when an advertisement-triggered poll ran recently
@@ -893,17 +907,26 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             self._client.set_ble_device(service_info.device, rssi=service_info.rssi)
 
         # --- Status poll (TRV.GetStatus) ---
-        last_error = None
         retry = _PollRetry()
+        failed_read: tuple[float, str] | None = None
+
+        def skip_poll() -> bool:
+            if not self._stopped and not self._auth_paused():
+                return False
+            # Another command can pause authentication during the retry delay.
+            if failed_read is not None and self.state.last_rpc_poll == failed_read[0]:
+                self._status_failed(failed_read[1])
+            return True
+
         for attempt in range(1, MAX_RETRIES + 1):
-            if self._stopped or self._auth_paused():
-                return
+            if skip_poll():
+                return False
             try:
                 with self._attempt("poll", attempt) as job:
                     async with self._slot(job, retry):
-                        if self._stopped or self._auth_paused():
+                        if skip_poll():
                             job.data["result"] = "skipped"
-                            return
+                            return False
                         async with self._connection(
                             job, retry if attempt < MAX_RETRIES else None
                         ):
@@ -920,29 +943,19 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                                 config, device_info = await self._read_metadata()
                             await self._sync_schedule(status.schedule_rev)
                 break
-            except RpcRejectedError as err:
-                _LOGGER.warning("Status request rejected by %s: %s", self.device_name, err)
-                return
             except Exception as err:
-                last_error = err
-                if not self._retry_transport_error(err):
-                    return
-                if attempt < MAX_RETRIES and not self._stopped:
+                if not self._retry_transport_error(err) or attempt == MAX_RETRIES:
+                    self._status_failed(repr(err))
+                    return False
+                failed_read = (self.state.last_rpc_poll, repr(err))
+                if not self._stopped:
                     self._poll_retries.add(retry)
                     await self._wait_for_poll_retry(job, retry)
             finally:
                 self._poll_retries.discard(retry)
-        else:
-            _LOGGER.warning(
-                "Failed to poll %s after %d attempts: %s",
-                self.device_name,
-                MAX_RETRIES,
-                last_error,
-            )
-            return
 
         if self._stopped:
-            return
+            return True
         if needs_config:
             # Retry only the missing reads, outside both locks on a fresh link.
             if config is None:
@@ -979,7 +992,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             if device_info is None:
                 device_info = await self.async_rpc_command("Shelly.GetDeviceInfo")
                 if not self._is_current_entry():
-                    return
+                    return True
             if device_info and isinstance(device_info, dict):
                 fw = device_info.get("fw_id")
                 if fw and fw != self.state.firmware:
@@ -1005,6 +1018,14 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         # Notify entities after every successful poll so that sensors update
         # even when no BTHome advertisement arrives (e.g. power_save TRVs).
         self.async_update_listeners()
+        return True
+
+    @callback
+    def _async_handle_unavailable(self, service_info: BluetoothServiceInfoBleak) -> None:
+        """Report loss of the broadcasts independently of active reads."""
+        if self.available:
+            _LOGGER.info("Bluetooth unavailable for %s", self.device_name)
+        super()._async_handle_unavailable(service_info)
 
     @callback
     def _async_handle_bluetooth_event(
@@ -1058,6 +1079,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
             self.state.last_advertisement = time.time()
 
+        if not self.available and self._last_unavailable_time:
+            _LOGGER.info("Bluetooth recovered for %s", self.device_name)
         super()._async_handle_bluetooth_event(service_info, change)
 
     def _is_current_entry(self) -> bool:
@@ -1112,7 +1135,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             if link_worked or first_startup_failure
             else AUTH_RETRY_INTERVAL
         )
-        _LOGGER.warning(
+        _LOGGER.debug(
             "BLE authentication failed for %s, backing off for %ds: %s",
             self.device_name,
             self._auth_retry_interval,
@@ -1124,9 +1147,12 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         return False
 
     async def async_poll_status(self) -> None:
-        """Manually trigger a full status poll and notify entities."""
-        await self._async_update(None)
-        self.async_update_listeners()
+        """Surface failed or paused reads to the user who requested them."""
+        if not await _shielded(self._async_update_impl(None)):
+            raise HomeAssistantError(
+                f"Could not refresh status for {self.device_name}. Check the Bluetooth "
+                "proxy and use Reconnect Bluetooth if authentication is paused."
+            )
 
     async def async_reconnect(self) -> None:
         """Allow one explicit status read during the TRV's pairing window."""
@@ -1146,6 +1172,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                         self._auth_failed_at = 0
         except Exception as err:
             self._retry_transport_error(err)
+            self._status_failed(repr(err))
             raise HomeAssistantError(
                 f"Could not read {self.device_name} over Bluetooth. Check the proxy "
                 "and press Reconnect Bluetooth while bLE is flashing on the valve."
@@ -1245,8 +1272,10 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
             and time.time() - self._confirmed_target_at < TARGET_CONFIRM_MAX_AGE
         )
 
-    async def _read_target(self) -> float | None:
+    async def _read_target(self, request: _TargetRequest) -> float | None:
+        request.unanswered_read_after = self.state.last_rpc_poll
         status = await self._client.async_get_status()
+        request.unanswered_read_after = None
         self._apply_status(status)
         self.async_update_listeners()
         return status.target_C
@@ -1259,6 +1288,10 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         # under both locks without making the caller wait for proxy teardown.
         worker = _start_task(self._set_target_with_retries(target_c, verify_delay, request))
         done, _ = await asyncio.wait({worker}, timeout=TARGET_TIMEOUT)
+        # A newer request can replace this write without getting a reply.
+        # Only a successful status read supersedes an unanswered read.
+        if request.unanswered_read_after == self.state.last_rpc_poll:
+            self._status_failed("target verification failed")
         if done:
             return worker.result()
         # A backend may finish connecting despite cancellation. Invalidate this
@@ -1308,7 +1341,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                                     return False
                                 if uncertain:
                                     job.start("read_before_retry")
-                                    actual = await self._read_target()
+                                    actual = await self._read_target(request)
                                     if actual is None:
                                         job.data["result"] = "unknown"
                                         return False
@@ -1328,7 +1361,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                                 job.start("verify_delay")
                                 await asyncio.sleep(verify_delay)
                                 job.start("verify")
-                                actual = await self._read_target()
+                                actual = await self._read_target(request)
                                 uncertain = actual is None
                                 if actual is not None and abs(actual - target_c) < 0.1:
                                     request.verified = True

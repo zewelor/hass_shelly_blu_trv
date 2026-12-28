@@ -30,6 +30,9 @@ from custom_components.shelly_blu_trv.shelly_ble import (
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(
+            patch("custom_components.shelly_blu_trv.coordinator.PROXY_COOLDOWN", 0)
+        )
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (directory / "custom_components").symlink_to(
             Path(trv.__file__).resolve().parents[1]
@@ -290,19 +293,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hass.states.get(hall).state, "unknown")
 
             clock.time.return_value += 60
-            coordinator._async_handle_bluetooth_event(
-                Mock(
-                    device=None,
-                    rssi=-75,
-                    manufacturer_data={},
-                    service_data={"fcd2": bytes.fromhex("440095016445c80045ce00")},
-                ),
-                None,
-            )
+            self.advertise(coordinator)
             self.assertEqual(hass.states.get(self.valve).attributes["temperature"], 20)
             coordinator.client.connect.assert_awaited_once()
             self.assertEqual(hass.states.get(office).state, "2025-01-01T00:00:00+00:00")
-            await coordinator.async_poll_status()
+            await coordinator._async_update(None)
             self.assertEqual(coordinator.client.async_get_status.await_count, 2)
             self.assertEqual(hass.states.get(office).state, "2025-01-01T00:00:00+00:00")
 
@@ -315,34 +310,268 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await hass.async_block_till_done()
         self.assertEqual(hass.states.get(office).state, "unknown")
 
+    def entity_id(self, domain, key):
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            domain, trv.DOMAIN, f"{self.coordinator.base_unique_id}-{key}"
+        )
+        self.assertIsNotNone(entity_id, key)
+        return entity_id
+
+    def advertise(self, coordinator, payload="440095016445c80045ce0045d700"):
+        coordinator._async_handle_bluetooth_event(
+            Mock(
+                device=None,
+                time=asyncio.get_running_loop().time(),
+                rssi=-75,
+                manufacturer_data={},
+                service_data={"fcd2": bytes.fromhex(payload)},
+            ),
+            None,
+        )
+
+    async def call_entity(self, entity_id, service, **data):
+        await self.hass.services.async_call(
+            entity_id.split(".")[0],
+            service,
+            {"entity_id": entity_id, **data},
+            blocking=True,
+        )
+
+    async def press(self, key):
+        await self.call_entity(self.entity_id("button", key), "press")
+
+    async def test_failed_refresh_reports_error(self):
+        self.coordinator.client.async_get_status = AsyncMock(
+            side_effect=RpcRejectedError("busy")
+        )
+        with self.assertRaises(HomeAssistantError):
+            await self.press("poll_status")
+
+    async def test_failed_poll_interrupted_by_authentication_pause(self):
+        client = self.coordinator.client
+        client.async_get_status = AsyncMock(
+            side_effect=[ShellyBluTrvStatus(pos=28), TimeoutError()]
+        )
+        await self.press("reconnect")
+        position = self.entity_id("sensor", "valve_position")
+        self.assertEqual(self.hass.states.get(position).state, "28")
+
+        async def identify_during_backoff(job, retry):
+            with self.assertRaises(HomeAssistantError):
+                await self.press("identify")
+
+        client.async_rpc_call = AsyncMock(
+            side_effect=ConnectionError("Insufficient encryption")
+        )
+        with (
+            patch.object(self.coordinator, "_wait_for_poll_retry", identify_during_backoff),
+            self.assertRaises(HomeAssistantError),
+        ):
+            await self.press("poll_status")
+        self.assertEqual(client.async_get_status.await_count, 2)
+        client.async_rpc_call.assert_awaited_once()
+        self.assertEqual(self.hass.states.get(position).state, "unavailable")
+
+    async def test_failed_poll_hides_stale_status_until_refresh(self):
+        coordinator = self.coordinator
+        client = coordinator.client
+        client.async_get_status = AsyncMock(
+            side_effect=[
+                ShellyBluTrvStatus(pos=25),
+                RpcRejectedError("busy"),
+                ShellyBluTrvStatus(pos=40),
+            ]
+        )
+        client.async_get_config = AsyncMock(return_value={"min_valve_position": 10})
+        client.async_get_device_info = AsyncMock(return_value={})
+        state = self.hass.states.get
+        position = self.entity_id("sensor", "valve_position")
+        active = {
+            position: "25",
+            self.valve: "heat",
+            self.entity_id("switch", "silent_mode"): "off",
+            self.entity_id("number", "min-valve-position"): "10",
+            self.entity_id("binary_sensor", "battery_low"): "off",
+        }
+        await coordinator._async_update(None)
+        for entity_id, value in active.items():
+            self.assertEqual(state(entity_id).state, value, entity_id)
+        self.advertise(coordinator)
+        await coordinator._async_poll()
+        for entity_id in active:
+            self.assertEqual(state(entity_id).state, "unavailable", entity_id)
+
+        battery = self.entity_id("sensor", "battery")
+        refresh = self.entity_id("button", "poll_status")
+        firmware = self.entity_id("update", "firmware")
+        coordinator._async_handle_unavailable(Mock(time=123))
+        for entity_id in (battery, refresh, firmware):
+            self.assertEqual(state(entity_id).state, "unavailable", entity_id)
+        self.advertise(coordinator)
+        self.assertEqual(state(battery).state, "100")
+        self.assertEqual(state(firmware).state, "on")
+        self.assertEqual(
+            state(self.entity_id("sensor", "current_temperature")).state, "20.6"
+        )
+        self.assertEqual(state(self.entity_id("number", "external-temp")).state, "21.5")
+        for entity_id in active:
+            self.assertEqual(state(entity_id).state, "unavailable", entity_id)
+
+        await self.press("poll_status")
+        active[position] = "40"
+        for entity_id, value in active.items():
+            self.assertEqual(state(entity_id).state, value, entity_id)
+
+    async def test_failed_status_keeps_only_advertised_temperatures(self):
+        coordinator = self.coordinator
+        coordinator.client.async_get_status = AsyncMock(
+            side_effect=[
+                ShellyBluTrvStatus(current_C=18, target_C=19),
+                RpcRejectedError("busy"),
+            ]
+        )
+        self.advertise(coordinator)
+        await self.press("reconnect")
+        current = self.entity_id("sensor", "current_temperature")
+        target = self.entity_id("sensor", "target_temperature")
+        state = self.hass.states.get
+        self.assertEqual((state(current).state, state(target).state), ("18", "19"))
+        with self.assertRaises(HomeAssistantError):
+            await self.press("reconnect")
+        self.advertise(coordinator, "44 00 96 01 5a")  # Battery only
+        self.assertEqual(state(current).state, "unavailable")
+        self.assertEqual(state(target).state, "unavailable")
+        self.advertise(coordinator, "44 00 97 01 5a 45 dc00 45 eb00")
+        self.assertEqual((state(current).state, state(target).state), ("23.5", "22.0"))
+        self.assertEqual(state(self.valve).state, "unavailable")
+
     async def test_reconnect_button_reads_status_during_pause_without_writes(self):
         hass, coordinator = self.hass, self.coordinator
         client = coordinator.client
-        client.async_get_status = AsyncMock(side_effect=ConnectionError("Insufficient encryption"))
+        client.async_get_status = AsyncMock(
+            side_effect=ConnectionError("Insufficient encryption")
+        )
         client.async_rpc_call = AsyncMock()
-        await coordinator.async_poll_status()
+        await coordinator._async_update(None)
+        self.assertEqual(hass.states.get(self.valve).state, "unavailable")
         self.assertTrue(coordinator._auth_paused())
 
-        async def press(key):
-            entity_id = er.async_get(hass).async_get_entity_id(
-                "button", trv.DOMAIN, f"{coordinator.base_unique_id}-{key}"
-            )
-            self.assertIsNotNone(entity_id, key)
-            await hass.services.async_call(
-                "button", "press", {"entity_id": entity_id}, blocking=True
-            )
-
-        await press("poll_status")
+        with self.assertRaises(HomeAssistantError):
+            await self.press("poll_status")
         client.connect.assert_awaited_once()
         client.async_get_status.side_effect = None
         client.async_get_status.return_value = ShellyBluTrvStatus(pos=25, target_C=21)
-        await press("reconnect")
+        await self.press("reconnect")
         self.assertFalse(coordinator._auth_paused())
         self.assertEqual(hass.states.get(self.valve).attributes["temperature"], 21)
         self.assertEqual(client.async_get_status.await_count, 2)
         self.assertEqual(client.disconnect.await_count, 2)
         client.async_rpc_call.assert_not_awaited()
         self.assertIs(self.entry.runtime_data, coordinator)
+
+    async def test_device_buttons_send_the_requested_command(self):
+        rpc = self.coordinator.client.async_rpc_call = AsyncMock(return_value=None)
+        await self.press("calibrate")
+        rpc.assert_awaited_once_with("TRV.Calibrate", {"id": 0})
+        await self.press("identify")
+        rpc.assert_awaited_with("Trv.ShowMessage", {"id": 0, "msg": "HELLO"})
+        with patch("time.time", return_value=1735689600):
+            await self.press("sync_time")
+        rpc.assert_awaited_with("Sys.SetTime", {"unixtime": 1735689600, "tz": "UTC0"})
+
+    async def test_heat_boost_and_config_controls(self):
+        client = self.coordinator.client
+        client.async_get_status = AsyncMock(return_value=ShellyBluTrvStatus(pos=0))
+        client.async_get_config = AsyncMock(
+            return_value={"enable": True, "min_valve_position": 0}
+        )
+        client.async_get_device_info = AsyncMock(return_value={})
+        await self.press("poll_status")
+        rpc = client.async_rpc_call = AsyncMock(return_value=None)
+        state = self.hass.states.get
+        self.assertEqual(state(self.valve).attributes["hvac_action"], "idle")
+        for mode in ("off", "heat"):
+            await self.call_entity(self.valve, "set_hvac_mode", hvac_mode=mode)
+            rpc.assert_awaited_with(
+                "Trv.SetConfig", {"id": 0, "config": {"enable": mode == "heat"}}
+            )
+            self.assertEqual(state(self.valve).state, mode)
+
+        await self.call_entity(self.valve, "set_preset_mode", preset_mode="boost")
+        rpc.assert_awaited_with("TRV.SetBoost", {"id": 0, "duration": 1800})
+        self.assertEqual(state(self.valve).attributes["preset_mode"], "boost")
+        await self.call_entity(self.valve, "set_preset_mode", preset_mode="none")
+        rpc.assert_awaited_with("TRV.ClearBoost", {"id": 0})
+        self.assertEqual(state(self.valve).attributes["preset_mode"], "none")
+
+        silent = self.entity_id("switch", "silent_mode")
+        for value, method in (("on", "TRV.SetFlag"), ("off", "TRV.ClearFlag")):
+            await self.call_entity(silent, f"turn_{value}")
+            rpc.assert_awaited_with(method, {"id": 0, "flag": "silent_mode"})
+            self.assertEqual(state(silent).state, value)
+        minimum = self.entity_id("number", "min-valve-position")
+        await self.call_entity(minimum, "set_value", value=15)
+        rpc.assert_awaited_with(
+            "Trv.SetConfig", {"id": 0, "config": {"min_valve_position": 15}}
+        )
+        self.assertEqual(state(minimum).state, "15")
+
+    async def test_external_temperature_debounce_and_keepalive(self):
+        rpc = self.coordinator.client.async_rpc_call = AsyncMock(return_value=None)
+        external = self.entity_id("number", "external-temp")
+        with patch("custom_components.shelly_blu_trv.coordinator.time") as clock:
+            clock.time.return_value = 1735689600
+            for value in (20.5, 20.5, 21):
+                await self.call_entity(external, "set_value", value=value)
+            rpc.assert_awaited_once_with(
+                "TRV.SetExternalTemperature", {"id": 0, "t_C": 20.5}
+            )
+            self.assertEqual(self.hass.states.get(external).state, "20.5")
+            clock.time.return_value += 3600
+            await self.call_entity(external, "set_value", value=20.5)
+            self.assertEqual(rpc.await_count, 2)
+
+    async def test_rejected_temperature_change_keeps_last_reading(self):
+        client = self.coordinator.client
+        client.async_get_status = AsyncMock(
+            return_value=ShellyBluTrvStatus(target_C=20)
+        )
+        await self.press("reconnect")
+        client.async_rpc_call = AsyncMock(side_effect=RpcRejectedError("busy"))
+        with self.assertRaisesRegex(HomeAssistantError, "21"):
+            await self.call_entity(self.valve, "set_temperature", temperature=21)
+        client.async_rpc_call.assert_awaited_once_with(
+            "TRV.SetTarget", {"id": 0, "target_C": 21}
+        )
+        self.assertEqual(self.hass.states.get(self.valve).attributes["temperature"], 20)
+
+    async def test_failed_target_read_and_partial_recovery(self):
+        client = self.coordinator.client
+        client.async_rpc_call = AsyncMock(return_value=None)
+        client.async_get_status = AsyncMock(
+            side_effect=[
+                ShellyBluTrvStatus(pos=28, target_C=20),
+                RpcRejectedError("busy"),
+                ShellyBluTrvStatus(target_C=21),
+            ]
+        )
+        await self.press("reconnect")
+        state = self.hass.states.get
+        position = self.entity_id("sensor", "valve_position")
+        self.assertEqual(state(position).state, "28")
+        with self.assertRaises(HomeAssistantError):
+            await self.call_entity(self.valve, "set_temperature", temperature=21)
+        client.async_rpc_call.assert_awaited_once_with(
+            "TRV.SetTarget", {"id": 0, "target_C": 21}
+        )
+        with self.subTest("verification failed"):
+            self.assertEqual(state(self.valve).state, "unavailable")
+            self.assertEqual(state(position).state, "unavailable")
+
+        await self.press("reconnect")
+        self.assertEqual(state(self.valve).attributes["temperature"], 21)
+        self.assertEqual(state(position).state, "unknown")
+        self.assertIsNone(state(self.valve).attributes.get("hvac_action"))
 
     async def test_quick_temperature_steps_only_verify_the_last_target(self):
         client = self.coordinator.client
@@ -365,12 +594,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         )
 
         async def set_temperature(value):
-            await self.hass.services.async_call(
-                "climate",
-                "set_temperature",
-                {"entity_id": self.valve, "temperature": value},
-                blocking=True,
-            )
+            await self.call_entity(self.valve, "set_temperature", temperature=value)
 
         async with asyncio.timeout(15):
             first = asyncio.create_task(set_temperature(19.5))
@@ -400,7 +624,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(update.__name__, level="ERROR"):
             for _ in range(2):
                 await check.async_refresh()
-                self.assertEqual(hass.states.get(firmware.entity_id).state, "unknown")
+                self.assertEqual(hass.states.get(firmware.entity_id).state, "unavailable")
+                self.assertNotEqual(hass.states.get(self.valve).state, "unavailable")
         await check.async_refresh()
         self.assertEqual(hass.states.get(firmware.entity_id).state, "off")
         self.coordinator.client.connect.assert_not_awaited()
