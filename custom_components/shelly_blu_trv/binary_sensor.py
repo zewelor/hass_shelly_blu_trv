@@ -10,13 +10,11 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 from .shelly_ble import ShellyBluTrvState
 
@@ -67,11 +65,11 @@ BINARY_SENSOR_DESCRIPTIONS: list[ShellyBluTrvBinarySensorDescription] = [
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ShellyBluTrvConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Shelly BLU TRV binary sensors."""
-    coordinator: ShellyBluTrvCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_entities(
         ShellyBluTrvBinarySensor(coordinator, description)
         for description in BINARY_SENSOR_DESCRIPTIONS

@@ -8,7 +8,6 @@ from homeassistant.components.bluetooth import (
     async_ble_device_from_address,
     async_scanner_devices_by_address,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
@@ -24,7 +23,7 @@ from .const import (
     DOMAIN,
     PLATFORMS,
 )
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .services import async_setup_services
 from .update import setup_firmware
 
@@ -40,7 +39,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ShellyBluTrvConfigEntry
+) -> bool:
     """Set up Shelly BLU TRV from a config entry."""
     address = entry.data[CONF_DEVICE_ADDRESS]
     device_name = entry.data[CONF_DEVICE_NAME]
@@ -96,10 +97,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         model=model,
         firmware=firmware,
         preferred_proxy=preferred_proxy,
-        config_entry_id=entry.entry_id,
+        config_entry=entry,
     )
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -108,29 +109,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Fire an immediate connection attempt so that BLE bonding can complete
     # within the TRV's 30-second pairing window without waiting for the first
     # advertisement-triggered poll (which can take 60-90 s).
-    # Pairing flow: put TRV in pairing mode → save integration options →
-    # this probe fires within ~2 s of the reload → bonding completes.
     hass.async_create_task(coordinator.async_startup_probe())
-
-    async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-        """Reload the config entry when options change.
-
-        A full reload is required so that async_setup_entry re-runs with the
-        new preferred_proxy, creates a fresh coordinator, and fires the startup
-        probe.  Scheduling a task on the existing coordinator is unreliable —
-        the task can be silently dropped before the event loop yields.
-        """
-        _LOGGER.debug("Options updated for %s — reloading config entry", entry.title)
-        await hass.config_entries.async_reload(entry.entry_id)
-
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(
+    hass: HomeAssistant, entry: ShellyBluTrvConfigEntry
+) -> bool:
     """Unload a config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-    return unload_ok
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

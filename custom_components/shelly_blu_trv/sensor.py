@@ -13,7 +13,6 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
@@ -23,8 +22,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 from .shelly_ble import ShellyBluTrvState
 
@@ -112,11 +110,11 @@ SENSOR_DESCRIPTIONS: list[ShellyBluTrvSensorDescription] = [
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ShellyBluTrvConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Shelly BLU TRV sensors."""
-    coordinator: ShellyBluTrvCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_entities(
         ShellyBluTrvSensor(coordinator, description)
         for description in SENSOR_DESCRIPTIONS

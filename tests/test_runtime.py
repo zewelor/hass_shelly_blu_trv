@@ -12,6 +12,7 @@ from homeassistant import bootstrap, config_entries, loader
 from homeassistant.const import CONF_ADDRESS, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import _load_services_file
 from homeassistant.util import dt as dt_util
@@ -20,7 +21,7 @@ from voluptuous import Invalid
 
 from custom_components import shelly_blu_trv as trv
 from custom_components.shelly_blu_trv import config_flow as cf
-from custom_components.shelly_blu_trv import update
+from custom_components.shelly_blu_trv import diagnostics, update
 from custom_components.shelly_blu_trv.shelly_ble import (
     RpcRejectedError,
     ShellyBluTrvStatus,
@@ -95,7 +96,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.valve = climate.entity_id
 
     def mock_radio(self):
-        coordinator = self.hass.data[trv.DOMAIN][self.entry.entry_id]
+        coordinator = self.entry.runtime_data
         coordinator._refresh_ble_device = Mock()
         coordinator._resolve_proxy_source = Mock(return_value=None)
         coordinator.client.connect = AsyncMock()
@@ -132,13 +133,32 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.states.get(firmware.entity_id).state, "off")
         self.session.get.assert_called_once()
         self.assertTrue(await hass.config_entries.async_unload(entry.entry_id))
-        self.assertNotIn(entry.entry_id, hass.data[trv.DOMAIN])
+        self.assertFalse(hasattr(entry, "runtime_data"))
         self.assertTrue(await hass.config_entries.async_setup(entry.entry_id))
         await hass.async_block_till_done()
         reloaded = hass.states.get(firmware.entity_id)
         self.assertEqual(reloaded.attributes["installed_version"], "1.5.2")
         self.assertEqual(reloaded.state, "off")
         self.assertIsNone(hass.states.get(last_read))
+
+    async def test_late_firmware_retry_cannot_overwrite_reloaded_device(self):
+        registry = dr.async_get(self.hass)
+        (device,) = dr.async_entries_for_config_entry(registry, self.entry.entry_id)
+        original = device.sw_version
+        client = self.coordinator.client
+        client.async_get_status = AsyncMock(return_value=ShellyBluTrvStatus(pos=25))
+        client.async_get_config = AsyncMock(return_value={})
+        client.async_get_device_info = AsyncMock(side_effect=TimeoutError)
+
+        async def late_reply(method, params):
+            await self.hass.config_entries.async_reload(self.entry.entry_id)
+            return {"fw_id": "1.0.0"}
+
+        client.async_rpc_call = AsyncMock(side_effect=late_reply)
+        await self.coordinator.async_poll_status()
+        client.async_rpc_call.assert_awaited_once_with("Shelly.GetDeviceInfo", None)
+        self.assertIsNot(self.entry.runtime_data, self.coordinator)
+        self.assertEqual(registry.async_get(device.id).sw_version, original)
 
     async def test_options_show_last_read_without_enabling_the_sensor_or_polling(self):
         hass, coordinator = self.hass, self.coordinator
@@ -176,6 +196,61 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(hass.states.get("sensor.office_last_successful_status_read"))
         self.assertTrue(await hass.config_entries.async_unload(self.entry.entry_id))
         self.assertEqual((await open_options(self.entry))["last_status_read"], "—")
+
+    async def test_unloaded_diagnostics_have_no_bluetooth_history(self):
+        self.assertTrue(await self.hass.config_entries.async_unload(self.entry.entry_id))
+        self.assertEqual(
+            await diagnostics.async_get_config_entry_diagnostics(self.hass, self.entry),
+            {"first_pair_failure": None, "ble_attempts": []},
+        )
+
+    async def test_renaming_entry_does_not_restart_bluetooth(self):
+        probe = trv.ShellyBluTrvCoordinator.async_startup_probe
+        probe.reset_mock()
+        self.hass.config_entries.async_update_entry(self.entry, title="Study")
+        await self.hass.async_block_till_done()
+        probe.assert_not_awaited()
+        self.assertIs(self.entry.runtime_data, self.coordinator)
+
+    async def test_proxy_changes_only_restart_the_selected_valve_once(self):
+        hall = await self.add_hall_valve()
+        hall_coordinator = hall.runtime_data
+        probe = trv.ShellyBluTrvCoordinator.async_startup_probe
+        probe.reset_mock()
+        options = self.hass.config_entries.options
+        proxy = "02:00:00:00:00:01"
+        scanner = Mock(source=proxy)
+        device = Mock(
+            address=self.entry.data[trv.CONF_DEVICE_ADDRESS], details={"source": proxy}
+        )
+        devices = [Mock(scanner=scanner, ble_device=device)]
+        cf.async_scanner_devices_by_address.return_value = devices
+
+        async def save(source):
+            form = await options.async_init(self.entry.entry_id)
+            await options.async_configure(
+                form["flow_id"], {cf.CONF_PREFERRED_PROXY: source}
+            )
+            await self.hass.async_block_till_done()
+            self.assertEqual(
+                self.entry.options[cf.CONF_PREFERRED_PROXY], source or None
+            )
+            self.assertIs(hall.runtime_data, hall_coordinator)
+            return self.entry.runtime_data
+
+        with patch.object(
+            trv, "async_scanner_devices_by_address", return_value=devices
+        ):
+            selected = await save(proxy)
+            probe.assert_awaited_once()
+            self.assertIsNot(selected, self.coordinator)
+            self.assertIs(selected.ble_device, device)
+            self.assertIs(await save(proxy), selected)
+            probe.assert_awaited_once()
+            automatic = await save("")
+            self.assertIsNot(automatic, selected)
+            self.assertIsNot(automatic.ble_device, device)
+            self.assertEqual(probe.await_count, 2)
 
     async def test_last_status_read_is_diagnostic_and_specific_to_each_valve(self):
         hass = self.hass
@@ -267,7 +342,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.async_get_status.await_count, 2)
         self.assertEqual(client.disconnect.await_count, 2)
         client.async_rpc_call.assert_not_awaited()
-        self.assertIs(hass.data[trv.DOMAIN][self.entry.entry_id], coordinator)
+        self.assertIs(self.entry.runtime_data, coordinator)
 
     async def test_quick_temperature_steps_only_verify_the_last_target(self):
         client = self.coordinator.client
@@ -401,7 +476,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_schedule_write_only_reaches_selected_valve(self):
         hall = await self.add_hall_valve()
         office_rpc = self.coordinator.async_rpc_command = AsyncMock()
-        coordinator = self.hass.data[trv.DOMAIN][hall.entry_id]
+        coordinator = hall.runtime_data
         hall_rpc = coordinator.async_rpc_command = AsyncMock(return_value=None)
         await self.action(
             "update_schedule_rule", valve="climate.hall", rule_id=0, enable=False
@@ -472,7 +547,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceValidationError):
             await self.action("list_schedule_rules")
         self.assertTrue(await self.hass.config_entries.async_setup(self.entry.entry_id))
-        current = self.hass.data[trv.DOMAIN][self.entry.entry_id]
+        current = self.entry.runtime_data
         current.async_rpc_command = AsyncMock(
             return_value={"schedule_rev": 2, "rules": []}
         )

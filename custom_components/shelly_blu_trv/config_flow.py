@@ -13,10 +13,10 @@ from homeassistant.components.bluetooth import (
     async_scanner_devices_by_address,
 )
 from homeassistant.config_entries import (
-    ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import callback
@@ -38,6 +38,7 @@ from .const import (
     DOMAIN,
     SHELLY_MANUFACTURER_ID,
 )
+from .coordinator import ShellyBluTrvConfigEntry
 from .shelly_ble import ShellyBluTrvBleClient
 
 _PROXY_AUTO = ""  # sentinel: let HA pick the best available proxy
@@ -52,9 +53,11 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> ShellyBluTrvOptionsFlow:
+    def async_get_options_flow(
+        config_entry: ShellyBluTrvConfigEntry,
+    ) -> ShellyBluTrvOptionsFlow:
         """Return the options flow."""
-        return ShellyBluTrvOptionsFlow(config_entry)
+        return ShellyBluTrvOptionsFlow()
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -266,12 +269,8 @@ class ShellyBluTrvConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
-class ShellyBluTrvOptionsFlow(OptionsFlow):
+class ShellyBluTrvOptionsFlow(OptionsFlowWithReload):
     """Handle options for Shelly BLU TRV."""
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize the options flow."""
-        self._config_entry = config_entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -283,7 +282,8 @@ class ShellyBluTrvOptionsFlow(OptionsFlow):
                 data={CONF_PREFERRED_PROXY: selected if selected != _PROXY_AUTO else None}
             )
 
-        address = self._config_entry.data[CONF_DEVICE_ADDRESS]
+        entry: ShellyBluTrvConfigEntry = self.config_entry
+        address = entry.data[CONF_DEVICE_ADDRESS]
         proxy_options: dict[str, str] = {_PROXY_AUTO: "Auto (best available)"}
         for sd in async_scanner_devices_by_address(
             self.hass, address, connectable=True
@@ -292,17 +292,18 @@ class ShellyBluTrvOptionsFlow(OptionsFlow):
             name = getattr(sd.scanner, "name", source)
             proxy_options[source] = f"{name} ({source})"
 
-        current = self._config_entry.options.get(CONF_PREFERRED_PROXY) or _PROXY_AUTO
-        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+        current = entry.options.get(CONF_PREFERRED_PROXY) or _PROXY_AUTO
         last_read = "—"
-        if coordinator and (timestamp := coordinator.state.last_rpc_poll):
+        if entry.state is ConfigEntryState.LOADED and (
+            timestamp := entry.runtime_data.state.last_rpc_poll
+        ):
             local = dt_util.as_local(dt_util.utc_from_timestamp(timestamp))
             last_read = local.strftime("%Y-%m-%d %H:%M:%S %Z")
 
         return self.async_show_form(
             step_id="init",
             description_placeholders={
-                "name": self._config_entry.title,
+                "name": entry.title,
                 "last_status_read": last_read,
             },
             data_schema=vol.Schema(

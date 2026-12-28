@@ -7,13 +7,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
 
@@ -86,11 +84,11 @@ BUTTON_DESCRIPTIONS: list[ShellyBluTrvButtonDescription] = [
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ShellyBluTrvConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Shelly BLU TRV buttons."""
-    coordinator: ShellyBluTrvCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_entities(
         ShellyBluTrvButton(coordinator, description)
         for description in BUTTON_DESCRIPTIONS

@@ -11,7 +11,6 @@ from homeassistant.components.climate import (
     HVACAction,
     HVACMode,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -19,12 +18,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     DEFAULT_BOOST_DURATION,
-    DOMAIN,
     TRV_MAX_TEMP,
     TRV_MIN_TEMP,
     TRV_TEMP_STEP,
 )
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,12 +33,11 @@ PRESET_NONE = "none"
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ShellyBluTrvConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Shelly BLU TRV climate entity."""
-    coordinator: ShellyBluTrvCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([ShellyBluTrvClimate(coordinator)])
+    async_add_entities([ShellyBluTrvClimate(entry.runtime_data)])
 
 
 class ShellyBluTrvClimate(ShellyBluTrvEntity, ClimateEntity):

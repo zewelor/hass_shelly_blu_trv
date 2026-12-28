@@ -16,7 +16,6 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.shelly_blu_trv import coordinator as co
 from custom_components.shelly_blu_trv import shelly_ble as ble
 from custom_components.shelly_blu_trv.climate import ShellyBluTrvClimate
-from custom_components.shelly_blu_trv.const import DOMAIN
 from custom_components.shelly_blu_trv.coordinator import COMMAND_FAILED
 from custom_components.shelly_blu_trv.diagnostics import (
     async_get_config_entry_diagnostics,
@@ -43,8 +42,7 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
         self.client._client.read_gatt_char.side_effect = chunks
 
     async def test_first_pair_failure_survives_retries_in_diagnostics(self):
-        entry = Mock(entry_id="entry")
-        hass = Mock(data={DOMAIN: {"entry": Mock(client=self.client)}})
+        entry = Mock(runtime_data=Mock(client=self.client))
         backend = self.client._client
         backend.is_connected = True
         backend.pair.side_effect = [
@@ -58,7 +56,7 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
                 self.client._pair_attempted = False  # Fresh connection
                 denied = ble.BleakError(f"private GATT error={code}")
                 self.assertFalse(await self.client._async_secure_link(denied))
-        data = await async_get_config_entry_diagnostics(hass, entry)
+        data = await async_get_config_entry_diagnostics(Mock(), entry)
         failure = data["first_pair_failure"]
         self.assertEqual(failure["gatt_error"], 5)
         self.assertEqual(failure["pairing_error"], 80)
@@ -289,9 +287,9 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(co, "RETRY_DELAY", 0))
         self.enterContext(patch.object(co, "MAX_RETRIES", 2))
         self.c = co.ShellyBluTrvCoordinator(
-            Mock(data={}), Mock(), "test", "test", config_entry_id="entry"
+            Mock(data={}), Mock(), "test", "test", config_entry=Mock(entry_id="entry")
         )
-        self.c.hass.data[DOMAIN] = {"entry": self.c}
+        self.c.config_entry.runtime_data = self.c
         self.c._refresh_ble_device = Mock()
         self.c._resolve_proxy_source = Mock(return_value=None)
         self.c.async_update_listeners = Mock()
@@ -642,14 +640,33 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changes[-1][0], pn.UpdateType.ADDED)
         self.assertIn("5 min", changes[-1][1][notice_id]["message"])
 
+    async def test_late_status_during_unload_cannot_clear_auth_notice(self):
+        changes = self.watch_notifications()
+        with (
+            patch.object(co.ActiveBluetoothDataUpdateCoordinator, "async_start"),
+            patch.object(co, "async_track_time_interval"),
+        ):
+            stop = self.c.async_start()
+        self.c._notify_bond_failure()
+
+        async def late_status():
+            # HA runs the stop callback before removing runtime_data.
+            stop()
+            return ble.ShellyBluTrvStatus(pos=25)
+
+        self.client.async_get_status = AsyncMock(side_effect=late_status)
+        await self.c.async_reconnect()
+        self.client.async_get_status.assert_awaited_once()
+        self.assertEqual([event for event, _ in changes], [pn.UpdateType.ADDED])
+
     async def test_old_coordinator_cannot_change_reloaded_entry_notice(self):
         changes = self.watch_notifications()
         denied = ble.BleakError("Insufficient encryption")
         old = self.c
         current = co.ShellyBluTrvCoordinator(
-            old.hass, Mock(), "test", "test", config_entry_id="entry"
+            old.hass, Mock(), "test", "test", config_entry=old.config_entry
         )
-        old.hass.data[DOMAIN]["entry"] = current
+        old.config_entry.runtime_data = current
         current._retry_transport_error(denied)
         current._auth_failed_at -= 300
         current._retry_transport_error(denied)

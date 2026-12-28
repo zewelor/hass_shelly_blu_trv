@@ -5,14 +5,12 @@ from __future__ import annotations
 import logging
 
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -20,11 +18,11 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ShellyBluTrvConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Shelly BLU TRV number entities."""
-    coordinator: ShellyBluTrvCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_entities([
         ShellyBluTrvExternalTemp(coordinator),
         ShellyBluTrvMinValvePosition(coordinator),

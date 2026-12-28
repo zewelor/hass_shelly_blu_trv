@@ -10,7 +10,6 @@ from homeassistant.components import bluetooth
 
 from custom_components.shelly_blu_trv import coordinator as co
 from custom_components.shelly_blu_trv import shelly_ble as ble
-from custom_components.shelly_blu_trv.const import DOMAIN
 from custom_components.shelly_blu_trv.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -26,7 +25,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch.object(co, "_proxy_queues", {}))
         self.enterContext(patch.object(co, "PROXY_COOLDOWN", 0))
-        self.hass = Mock(data={DOMAIN: {}})
+        self.hass = Mock(data={})
         self.opens = []
         self.a, self.b, self.c, self.d = [self.valve(label) for label in "ABCD"]
 
@@ -38,9 +37,9 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             label,
             "private",
             preferred_proxy=source,
-            config_entry_id=label,
+            config_entry=SimpleNamespace(entry_id=label),
         )
-        self.hass.data[DOMAIN][label] = c
+        c.config_entry.runtime_data = c
         c._refresh_ble_device = Mock()
         c.async_update_listeners = Mock()
         c.client.connect = AsyncMock(side_effect=lambda: self.opens.append(label))
@@ -418,7 +417,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.a.client.disconnect.side_effect = lambda: advance(1.0)
         with patch.object(co, "monotonic", clock, create=True):
             self.assertTrue(await self.a.async_set_target_verified(20, 0))
-        info = await async_get_config_entry_diagnostics(self.hass, Mock(entry_id="A"))
+        info = await async_get_config_entry_diagnostics(self.hass, self.a.config_entry)
         last = info["ble_attempts"][-1]
         self.assertEqual(last["ms"]["connect"], 125)
         self.assertEqual(last["ms"]["response"], 25)

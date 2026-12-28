@@ -17,7 +17,7 @@ from homeassistant.helpers.service import async_get_config_entry
 
 from . import schedule
 from .const import DOMAIN, TRV_MAX_TEMP, TRV_MIN_TEMP
-from .coordinator import COMMAND_FAILED
+from .coordinator import COMMAND_FAILED, ShellyBluTrvConfigEntry
 
 _LIST = "list_schedule_rules"
 _ADD = "add_schedule_rule"
@@ -126,8 +126,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             ):
                 raise ServiceValidationError("Select a Shelly BLU TRV climate entity.")
             entry_id = entity.config_entry_id
-        entry = async_get_config_entry(hass, DOMAIN, entry_id)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        entry: ShellyBluTrvConfigEntry = async_get_config_entry(hass, DOMAIN, entry_id)
         params = {"id": 0}
         if "rule_id" in rule:
             params["rule_id"] = rule.pop("rule_id")
@@ -137,7 +136,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             params["rule"] = rule
 
         method = _METHODS[call.service]
-        result = await coordinator.async_rpc_command(method, params)
+        result = await entry.runtime_data.async_rpc_command(method, params)
         if call.service == _LIST:
             if result is COMMAND_FAILED:
                 raise HomeAssistantError(f"{method} failed")

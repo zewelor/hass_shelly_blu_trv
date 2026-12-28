@@ -9,7 +9,6 @@ from functools import partial
 
 from aiohttp import ClientTimeout
 from homeassistant.components.update import UpdateDeviceClass, UpdateEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity import EntityCategory
@@ -17,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN
-from .coordinator import ShellyBluTrvCoordinator
+from .coordinator import ShellyBluTrvConfigEntry, ShellyBluTrvCoordinator
 from .entity import ShellyBluTrvEntity
 
 # Default version file used by BluTrv.CheckForUpdates on the BLU Gateway Gen3.
@@ -55,10 +54,12 @@ def setup_firmware(hass: HomeAssistant) -> None:
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: ShellyBluTrvConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add the firmware notification for this valve."""
-    async_add_entities([ShellyBluTrvUpdate(hass.data[DOMAIN][entry.entry_id])])
+    async_add_entities([ShellyBluTrvUpdate(entry.runtime_data)])
 
 
 class ShellyBluTrvUpdate(ShellyBluTrvEntity, UpdateEntity):

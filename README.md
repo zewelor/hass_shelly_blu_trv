@@ -1,8 +1,8 @@
 # Shelly BLU TRV for Home Assistant
 
 Control radiator valves locally over Bluetooth. Set the temperature, turn heating
-on or off, use boost and manage schedules stored on the valve. Home Assistant
-needs a Bluetooth adapter or proxy in range that supports **active connections**.
+on or off, use boost and manage schedules stored on the valve. You need Home Assistant
+2026.3 or later and a Bluetooth adapter or proxy in range that supports **active connections**.
 You can use an ESPHome Bluetooth proxy without a Shelly gateway.
 
 ## Installation

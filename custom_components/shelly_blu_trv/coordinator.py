@@ -35,6 +35,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
 )
 from homeassistant.components.persistent_notification import async_create as pn_create
 from homeassistant.components.persistent_notification import async_dismiss as pn_dismiss
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
@@ -42,7 +43,7 @@ from homeassistant.helpers.device_registry import async_get as dr_async_get
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import schedule
-from .const import DOMAIN, POLL_INTERVAL
+from .const import POLL_INTERVAL
 from .shelly_ble import (
     RpcRejectedError,
     ShellyBluTrvBleClient,
@@ -360,6 +361,9 @@ class _TargetRequest:
     attempt: _Attempt | None = None
 
 
+type ShellyBluTrvConfigEntry = ConfigEntry[ShellyBluTrvCoordinator]
+
+
 class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
     """Coordinator for Shelly BLU TRV device data."""
 
@@ -372,7 +376,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         model: str | None = None,
         firmware: str | None = None,
         preferred_proxy: str | None = None,
-        config_entry_id: str | None = None,
+        *,
+        config_entry: ShellyBluTrvConfigEntry,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -387,7 +392,7 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         self.ble_device = ble_device
         self.device_name = device_name
-        self.config_entry_id = config_entry_id
+        self.config_entry = config_entry
         self.base_unique_id = address.replace(":", "").lower()
 
         self.state = ShellyBluTrvState()
@@ -973,6 +978,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
             if device_info is None:
                 device_info = await self.async_rpc_command("Shelly.GetDeviceInfo")
+                if not self._is_current_entry():
+                    return
             if device_info and isinstance(device_info, dict):
                 fw = device_info.get("fw_id")
                 if fw and fw != self.state.firmware:
@@ -985,12 +992,12 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
                     self.state.firmware = fw
                     dr = dr_async_get(self.hass)
                     connection = (CONNECTION_BLUETOOTH, self.state.mac)
-                    if self.config_entry_id and hasattr(dr, "async_get_device_by_connection"):
+                    if hasattr(dr, "async_get_device_by_connection"):
                         dev = dr.async_get_device_by_connection(
-                            connection, self.config_entry_id
+                            connection, self.config_entry.entry_id
                         )
                     else:
-                        # HA before 2026.x has no per-config-entry lookup
+                        # Older HA versions lack the per-entry lookup.
                         dev = dr.async_get_device(connections={connection})
                     if dev:
                         dr.async_update_device(dev.id, sw_version=fw)
@@ -1053,29 +1060,12 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
 
         super()._async_handle_bluetooth_event(service_info, change)
 
-    def set_preferred_proxy(self, proxy_source: str | None) -> None:
-        """Update the preferred BT proxy at runtime (called from options listener).
-
-        Also resets the auth-failure backoff so that saving integration options
-        serves as a "retry now" trigger after re-pairing — no restart required.
-        """
-        self._preferred_proxy = proxy_source
-        if self._auth_failed_at:
-            _LOGGER.debug(
-                "Auth failure backoff cleared for %s (options saved)",
-                self.device_name,
-            )
-            self._auth_failed_at = 0
-        self._bond_failure_notified = False
-        _LOGGER.debug(
-            "Preferred proxy for %s set to: %s",
-            self.device_name,
-            proxy_source or "auto",
-        )
-
     def _is_current_entry(self) -> bool:
-        """A shielded BLE operation can finish after the entry was reloaded."""
-        return self.hass.data.get(DOMAIN, {}).get(self.config_entry_id) is self
+        """HA stops the coordinator before clearing or replacing runtime_data."""
+        return (
+            not self._stopped
+            and getattr(self.config_entry, "runtime_data", None) is self
+        )
 
     def _notify_bond_failure(self) -> None:
         """Notify once until the TRV returns a valid status."""
@@ -1177,10 +1167,8 @@ class ShellyBluTrvCoordinator(ActiveBluetoothDataUpdateCoordinator):
         Does NOT set _auth_failed_at on failure so a concurrent poll can still
         succeed (e.g. TRV bonds during the poll window instead of the probe).
 
-        Pairing flow:
-          1. Put TRV in pairing mode (30 s window).
-          2. Save integration options → probe fires within ~2 s.
-          3. Bonding completes; subsequent polls work normally.
+        To retry pairing without reloading the entry, put the TRV in pairing
+        mode and press Reconnect Bluetooth.
         """
         self._probe_in_progress = True
         _LOGGER.debug("Startup probe: attempting connection to %s", self.device_name)
