@@ -411,6 +411,20 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result, COMMAND_FAILED)
         self.assertFalse(self.issues)
 
+    async def test_startup_probe_leaves_proxy_free_while_waiting_for_device(self):
+        self.client.async_set_time = AsyncMock()
+        # A manual refresh holds the device lock and still needs the proxy.
+        async with self.c._device_lock:
+            probe = asyncio.create_task(self.c._async_startup_probe_impl())
+            await asyncio.sleep(0)  # Run the probe until it waits for the device.
+            self.assertTrue(self.c._probe_in_progress)
+            self.client.connect.assert_not_awaited()
+            proxy_busy = co._fallback_queue.locked()
+
+        await asyncio.wait_for(probe, timeout=1)
+        self.assertFalse(proxy_busy)
+        self.client.async_set_time.assert_awaited_once()
+
     async def test_failed_probe_preserves_auth_pause(self):
         denied = ble.BleakError("Insufficient encryption")
         self.client.async_get_status = AsyncMock(side_effect=denied)
