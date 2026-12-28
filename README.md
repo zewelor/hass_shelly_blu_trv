@@ -28,10 +28,53 @@ configuration’s `custom_components/` directory. Install only one copy.
    [press the valve’s button once](https://kb.shelly.cloud/knowledge-base/shelly-blu-trv)
    and confirm setup while `bLE` flashes. Do not hold the button.
 
+## Removing the integration
+
+1. Open **Settings → Devices & services → Integrations → Shelly BLU TRV**.
+2. Next to the valve entry you want to remove, select **⋮ → Delete** and confirm.
+3. Repeat for each remaining valve to remove the integration from Home Assistant.
+
+Removing an entry does not send an unpair command or delete schedules on the
+valve. If you want to delete rules, [remove them](#remove-a-rule) before
+deleting the entry.
+
 ## Schedules stored on the valve
 
 In **Developer Tools → Actions**, choose a Shelly BLU TRV action and select
-the valve’s climate entity. This example requests 20.5 °C at 07:30 on weekdays.
+one valve. In the script examples below, replace `climate.office` with that
+valve’s climate entity. All four actions require `valve`. Existing YAML can
+use `config_entry_id` instead. Supply only one of these fields.
+See the [action definitions](custom_components/shelly_blu_trv/services.yaml)
+for the selectors shown in Home Assistant.
+
+### List rules
+
+`shelly_blu_trv.list_schedule_rules` needs only `valve`. Scripts must set
+`response_variable` to capture the schedule revision (`schedule_rev`) and
+the list of `rules`. Each rule includes `rule_id`, `enable`, `timespec` and
+either `target_C` or `pos`. Note the uppercase C in the response.
+
+```yaml
+action: shelly_blu_trv.list_schedule_rules
+data:
+  valve: climate.office
+response_variable: schedule
+```
+
+### Add a rule
+
+`shelly_blu_trv.add_schedule_rule` requires `valve`, `timespec` and exactly
+one of `target_c` or `pos`. The same fields can be used when updating a rule.
+
+| Field | Value |
+| --- | --- |
+| `timespec` | Shelly cron expression in seconds, minutes, hours, day of month, month and day of week order. Omit leading zeros. |
+| `target_c` | Target temperature from 5 to 30 °C. |
+| `pos` | Valve position from 0 to 100%, as a whole number. |
+| `enable` | Optional. Use `true` to enable the rule or `false` to pause it. |
+
+This example requests 20.5 °C at 07:30 on weekdays. The optional
+`response_variable` saves the new rule’s ID as `created.rule_id`.
 
 ```yaml
 action: shelly_blu_trv.add_schedule_rule
@@ -42,10 +85,34 @@ data:
 response_variable: created
 ```
 
-Use `list_schedule_rules` to get rule IDs. Pass `rule_id` to
-`update_schedule_rule` or `remove_schedule_rule`. Set `enable: false` to pause a rule.
-Existing YAML can use `config_entry_id` in place of `valve`.
-See [all action fields](custom_components/shelly_blu_trv/services.yaml).
+### Update a rule
+
+`shelly_blu_trv.update_schedule_rule` requires `valve`, `rule_id` and at least
+one of `timespec`, `target_c`, `pos` or `enable`. Choose at most one of
+`target_c` and `pos`. The action returns no response data.
+
+To pause a rule, replace `3` with its nonnegative integer ID from list or add.
+
+```yaml
+action: shelly_blu_trv.update_schedule_rule
+data:
+  valve: climate.office
+  rule_id: 3
+  enable: false
+```
+
+### Remove a rule
+
+`shelly_blu_trv.remove_schedule_rule` requires `valve` and `rule_id`. Replace
+`3` with the nonnegative integer ID of the rule you want to delete. The action
+returns no response data.
+
+```yaml
+action: shelly_blu_trv.remove_schedule_rule
+data:
+  valve: climate.office
+  rule_id: 3
+```
 
 **If a change times out, list the rules before retrying.** The valve may have
 applied it. Check the valve’s clock and confirm that the rule runs as expected.
